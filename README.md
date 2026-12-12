@@ -36,5 +36,3 @@ For a production deployment, place the React build behind a static host or rever
 - Summary and Topics also support multiple selected documents.
 - Added FastAPI endpoints for upload, retrieval, learning tools and comparison.
 
-## Provenance
-The supplied archive had an existing Git remote at https://github.com/graghava2005/IKRLS. Confirm redistribution rights and preserve contributor attribution before publishing.

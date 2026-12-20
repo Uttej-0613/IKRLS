@@ -74,7 +74,7 @@ async def upload(files: List[UploadFile] = File(...)):
         raise HTTPException(400, "No files provided")
     results = []
     for f in files:
-        data = await f.read()
+        data = await f.read(MAX_FILE_SIZE_BYTES + 1)
         if len(data) > MAX_FILE_SIZE_BYTES:
             results.append(
                 {
@@ -314,3 +314,4 @@ if DIST.exists():
         if requested.is_file():
             return FileResponse(requested)
         return FileResponse(DIST / "index.html")
+

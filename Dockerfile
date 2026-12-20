@@ -13,6 +13,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY core ./core
 COPY backend ./backend
 COPY --from=frontend /web/dist ./frontend/dist
-COPY README.md .
+COPY README.md render_app.py ./
 EXPOSE 8000
-CMD ["uvicorn","backend.api:app","--host","0.0.0.0","--port","8000"]
+CMD ["uvicorn","render_app:app","--host","0.0.0.0","--port","8000"]

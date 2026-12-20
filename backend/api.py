@@ -310,7 +310,7 @@ if DIST.exists():
 
     @app.get("/{full_path:path}")
     async def frontend(full_path: str):
-        requested = DIST / full_path
-        if requested.is_file():
+        requested = (DIST / full_path).resolve()
+        if requested.is_relative_to(DIST.resolve()) and requested.is_file():
             return FileResponse(requested)
         return FileResponse(DIST / "index.html")

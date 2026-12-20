@@ -1,6 +1,9 @@
 from __future__ import annotations
 import hashlib
 import re
+import io
+import zipfile
+from pathlib import Path
 from .extractors import extract_document, sanitize_filename
 from .retriever import TfidfRetriever
 from .storage import Storage
@@ -22,7 +25,8 @@ from .comparison import compare_texts
 
 
 class IKRLSApp:
-    def __init__(self, db_path=None):
+    def __init__(self, db_path=None, public_limits=False):
+        self.public_limits = public_limits
         self.storage = Storage(db_path=db_path)
         self.documents = self.storage.load_all_documents()
         self.chunks = self.storage.load_all_chunks()
@@ -57,6 +61,8 @@ class IKRLSApp:
             safe_name = sanitize_filename(getattr(file, "name", "document"))
             try:
                 data = file.getvalue()
+                if self.public_limits:
+                    self._check_public_upload(safe_name, data)
                 doc_id = hashlib.sha256(data).hexdigest()[:16]
                 existing = self.storage.has_doc_id(doc_id)
                 if existing and existing != safe_name:
@@ -72,6 +78,10 @@ class IKRLSApp:
 
                 info = extract_document(safe_name, data)
                 text = info["text"].strip()
+                if self.public_limits:
+                    other_chars = sum(len(d["text"]) for name, d in self.documents.items() if name != safe_name)
+                    if len(text) > 200_000 or other_chars + len(text) > 400_000:
+                        raise ValueError("Guest text limit reached (200,000 characters per document; 400,000 per session).")
                 if not text:
                     raise ValueError("No readable text was extracted from the file.")
 
@@ -117,6 +127,24 @@ class IKRLSApp:
                 results.append({"name": safe_name, "status": "error", "error": str(exc)})
         self.retriever.fit(self.chunks)
         return results
+
+    def _check_public_upload(self, name, data):
+        if len(data) > 5 * 1024 * 1024:
+            raise ValueError("Guest file limit: 5 MB.")
+        if name not in self.documents and len(self.documents) >= 5:
+            raise ValueError("Guest limit: 5 documents. Delete one before uploading another.")
+        ext = Path(name).suffix.lower()
+        if ext in {".docx", ".pptx", ".xlsx", ".odt"}:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                entries = archive.infolist()
+                if (len(entries) > 500 or sum(e.file_size for e in entries) > 20 * 1024 * 1024
+                    or any(e.file_size > 10 * 1024 * 1024 or e.flag_bits & 1 for e in entries)):
+                    raise ValueError("Office archive exceeds guest safety limits.")
+        if ext == ".pdf":
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(data))
+            if len(reader.pages) > 50:
+                raise ValueError("Guest PDF limit: 50 pages.")
 
     def search(self, query: str, k: int = 5, sources: list[str] | None = None):
         return self.retriever.search(query, k, sources=sources)

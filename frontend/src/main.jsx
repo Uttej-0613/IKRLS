@@ -47,6 +47,7 @@ function App() {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [docs, setDocs] = useState([]);
+  const [guestMode, setGuestMode] = useState(false);
   const [conversations, setConversations] = useState([]);
   const [activeConv, setActiveConv] = useState(null);
   const [chatSearch, setChatSearch] = useState('');
@@ -112,6 +113,7 @@ function App() {
 
   useEffect(() => {
     refreshAll();
+    api('/api/health').then((health) => setGuestMode(health.guest === true)).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -206,6 +208,12 @@ function App() {
   const uploadFiles = async (e) => {
     const files = [...(e.target.files || [])];
     if (!files.length) return;
+    if (guestMode && (files.length > 3 || files.some(f => f.size > 5 * 1024 * 1024)
+        || files.reduce((total, f) => total + f.size, 0) > 10 * 1024 * 1024)) {
+      setError('Guest upload limit: 3 files, 5 MB each, 10 MB total.');
+      e.target.value = '';
+      return;
+    }
     setLoading(true);
     setError('');
     try {
@@ -403,6 +411,12 @@ function App() {
         </header>
 
         {error && <div className="banner-err">{error}</div>}
+        {guestMode && (
+          <div role="note" style={{ padding: '8px 16px', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+            Free guest workspace · No login required. Documents and chats expire after 30 minutes of inactivity
+            or a server restart. Up to 5 documents, 5 MB per file. Avoid uploading confidential files.
+          </div>
+        )}
 
         {/* HOME / DASHBOARD */}
         {page === 'home' && (

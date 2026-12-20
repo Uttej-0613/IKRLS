@@ -23,11 +23,13 @@ def run_ocr(image_bytes: bytes, lang: str = "eng") -> Dict:
     except Exception as exc:
         return {"text": "", "confidence": 0.0, "status": "error", "error": f"Invalid image: {exc}"}
 
+    if raw_img.width * raw_img.height > 12_000_000:
+        return {"text": "", "confidence": 0.0, "status": "error", "error": "Image exceeds 12 megapixels."}
     processed = preprocess_image(raw_img)
 
     try:
         import pytesseract
-        data = pytesseract.image_to_data(processed, lang=lang, output_type=pytesseract.Output.DICT)
+        data = pytesseract.image_to_data(processed, lang=lang, output_type=pytesseract.Output.DICT, timeout=15)
         words = []
         confs = []
         for txt, conf in zip(data.get("text", []), data.get("conf", [])):

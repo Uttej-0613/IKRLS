@@ -36,3 +36,22 @@ For a production deployment, place the React build behind a static host or rever
 - Summary and Topics also support multiple selected documents.
 - Added FastAPI endpoints for upload, retrieval, learning tools and comparison.
 
+
+## Public guest demo on Render
+
+The hosted app (`uvicorn render_app:app`) has no sign-in screen. It assigns a
+random, signed, secure HTTP-only guest cookie and stores each visitor's documents
+and chat history in a private temporary SQLite database. Guests cannot read or
+delete one another's documents or chats. The local backend command above is
+unchanged.
+
+Guest data is cleared after 30 minutes of inactivity (cleanup runs every minute)
+or a server restart/redeploy. Do not use this free demo for confidential or
+irreplaceable documents. Local browser notes are not part of the server session.
+
+Limits: 16 concurrent active workspaces, 5 documents per guest, 5 MB per file,
+up to 3 files per upload (11 MB total request), 50 pages per PDF, and 10 chats
+with 12 exchanges each. The service limits request concurrency and request rates
+and rejects oversized uploads. Free hosting is best-effort and can sleep.
+
+Run the guest regression tests with `python -m unittest discover -s tests -v` (install httpx for TestClient).

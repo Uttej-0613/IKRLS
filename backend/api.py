@@ -1,5 +1,8 @@
 from __future__ import annotations
 from pathlib import Path
+from contextvars import ContextVar
+from threading import Lock
+from starlette.concurrency import run_in_threadpool
 from typing import List
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,7 +21,26 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-engine = IKRLSApp()
+# The local server retains its original database. Hosted requests must bind
+# an isolated engine in render_app before accessing any document/chat route.
+request_engine: ContextVar[IKRLSApp | None] = ContextVar("request_engine", default=None)
+_local_engine = None
+_local_lock = Lock()
+
+
+class _EngineProxy:
+    def __getattr__(self, name):
+        global _local_engine
+        current = request_engine.get()
+        if current is None:
+            with _local_lock:
+                if _local_engine is None:
+                    _local_engine = IKRLSApp()
+                current = _local_engine
+        return getattr(current, name)
+
+
+engine = _EngineProxy()
 
 
 class Query(BaseModel):
@@ -72,15 +94,19 @@ def documents():
 async def upload(files: List[UploadFile] = File(...)):
     if not files:
         raise HTTPException(400, "No files provided")
+    public = engine.public_limits
+    if public and len(files) > 3:
+        raise HTTPException(413, "Upload at most 3 files at a time.")
+    limit = 5 * 1024 * 1024 if public else MAX_FILE_SIZE_BYTES
     results = []
     for f in files:
-        data = await f.read()
-        if len(data) > MAX_FILE_SIZE_BYTES:
+        data = await f.read(limit + 1)
+        if len(data) > limit:
             results.append(
                 {
                     "name": f.filename or "unknown",
                     "status": "error",
-                    "error": "File exceeds 25 MB size limit.",
+                    "error": f"File exceeds {limit // (1024 * 1024)} MB size limit.",
                 }
             )
             continue
@@ -92,7 +118,7 @@ async def upload(files: List[UploadFile] = File(...)):
             def getvalue(self):
                 return self._data
 
-        results.extend(engine.ingest_files([MemoryFile(f.filename or "document", data)]))
+        results.extend(await run_in_threadpool(engine.ingest_files, [MemoryFile(f.filename or "document", data)]))
     return {"results": results, "documents": documents()}
 
 
@@ -241,6 +267,8 @@ def list_conversations():
 
 @app.post("/api/conversations")
 def create_conversation(payload: ConversationCreate):
+    if engine.public_limits and len(engine.storage.list_conversations()) >= 10:
+        raise HTTPException(429, "Guest limit: 10 study chats. Delete a chat to create another.")
     cid = uuid.uuid4().hex[:12]
     return engine.storage.create_conversation(
         cid=cid,
@@ -286,6 +314,8 @@ def post_chat_message(cid: str, payload: ChatMessageRequest):
     conv = engine.storage.get_conversation(cid)
     if not conv:
         raise HTTPException(404, "Conversation not found")
+    if engine.public_limits and len(conv["messages"]) >= 24:
+        raise HTTPException(429, "Guest limit: 12 exchanges per chat. Start a new chat.")
     q = payload.question.strip()
     if not q:
         raise HTTPException(400, "Question is required")

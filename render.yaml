@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: ikrls-sample-demo
+    runtime: docker
+    plan: free
+    branch: deployment-demo
+    dockerfilePath: ./Dockerfile.demo
+    healthCheckPath: /_stcore/health
+    autoDeployTrigger: "off"

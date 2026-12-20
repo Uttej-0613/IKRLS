@@ -1,0 +1,7 @@
+**
+!requirements.txt
+!core/
+!core/**
+!deployment/
+!deployment/**
+!Dockerfile.demo

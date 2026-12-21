@@ -6,12 +6,13 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Dict, List
-from .ocr import run_ocr
+from .ocr import run_ocr, ocr_pdf_page
 
 SUPPORTED_EXTENSIONS = {
     ".pdf", ".doc", ".docx", ".txt", ".rtf", ".odt",
@@ -23,9 +24,9 @@ SUPPORTED_EXTENSIONS = {
 
 
 def sanitize_filename(name: str) -> str:
-    base = Path(name or "document").name
+    base = Path((name or "document").replace("\\", "/")).name
     cleaned = re.sub(r"[^A-Za-z0-9._ -]", "_", base).strip()
-    return cleaned or "document"
+    return cleaned[:230] if cleaned and cleaned not in {".", ".."} else "document"
 
 
 def clean(text: str) -> str:
@@ -73,12 +74,25 @@ def _convert_via_libreoffice(ext: str, data: bytes, target_ext: str) -> bytes:
         return out.read_bytes()
 
 
-def extract_document(name: str, data: bytes) -> Dict:
+def extract_document(name: str, data: bytes, public_limits=False) -> Dict:
     ext = Path(name).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise ValueError(f"Unsupported file type: {ext or 'unknown'}")
     if not data:
         raise ValueError("Uploaded file is empty.")
+
+    if ext in {".docx", ".pptx", ".xlsx", ".odt"}:
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                entries = archive.infolist()
+                if (len(entries) > 1500 or sum(e.file_size for e in entries) > 50 * 1024 * 1024
+                    or any(e.file_size > 20 * 1024 * 1024 or e.flag_bits & 1 for e in entries)):
+                    raise ValueError("Office document exceeds extraction limits.")
+        except zipfile.BadZipFile as exc:
+            raise ValueError("Invalid or corrupted Office file.") from exc
+
+    if public_limits and ext in {".doc", ".ppt", ".xls"}:
+        raise ValueError("Convert legacy Office files to DOCX, PPTX or XLSX first.")
 
     # Legacy Office formats via LibreOffice conversion
     if ext == ".doc":
@@ -98,28 +112,45 @@ def extract_document(name: str, data: bytes) -> Dict:
         try:
             reader = PdfReader(io.BytesIO(data))
         except Exception as exc:
-            raise ValueError(f"Invalid or corrupted PDF file: {exc}") from exc
-        empty_pages = []
+            raise ValueError("Invalid or corrupted PDF file.") from exc
+        if reader.is_encrypted:
+            raise ValueError("Encrypted PDFs are not supported. Upload an unlocked copy.")
+        page_count = len(reader.pages)
+        if page_count > (50 if public_limits else 300):
+            raise ValueError("PDF exceeds the page limit.")
+        warnings = []
+        ocr_count = 0
+        deadline = time.monotonic() + (30 if public_limits else 90)
         for idx, page in enumerate(reader.pages, 1):
-            txt = clean(page.extract_text() or "")
+            try:
+                txt = clean(page.extract_text() or "")
+            except Exception:
+                txt = ""
             if txt:
                 segments.append({"page": idx, "section": f"Page {idx}", "content_type": "text", "text": txt})
+                continue
+            if ocr_count >= (4 if public_limits else 12) or time.monotonic() >= deadline:
+                warnings.append(f"Page {idx}: no text; OCR processing limit reached.")
+                continue
+            ocr_count += 1
+            result = ocr_pdf_page(data, idx, timeout=max(1, min(6, int((deadline - time.monotonic()) / 2))))
+            if result.get("status") == "ok" and result.get("text", "").strip():
+                segments.append({"page": idx, "section": f"Page {idx}", "content_type": "ocr", "text": clean(result["text"])})
+                if result.get("confidence", 0) < 60:
+                    warnings.append(f"Page {idx}: low OCR confidence; verify against the original.")
             else:
-                empty_pages.append(idx)
+                warnings.append(f"Page {idx}: no readable text. {result.get('error') or 'OCR found no text.'}")
         if not segments:
-            raise ValueError(
-                f"No extractable text found in PDF ({len(reader.pages)} page(s)). "
-                "Scanned PDFs require Tesseract/Poppler OCR."
-            )
-        full_text = "\n".join(s["text"] for s in segments)
-        return {"text": full_text, "pages": len(reader.pages), "segments": segments, "type": "PDF"}
+            raise ValueError("No readable PDF text was extracted. " + (warnings[0] if warnings else "The PDF is empty."))
+        return {"text": "\n".join(s["text"] for s in segments), "pages": page_count,
+                "segments": segments, "type": "PDF", "warnings": warnings}
 
     if ext == ".docx":
         from docx import Document
         try:
             doc = Document(io.BytesIO(data))
         except Exception as exc:
-            raise ValueError(f"Invalid or corrupted DOCX file: {exc}") from exc
+            raise ValueError("Invalid or corrupted DOCX file.") from exc
         current_section = "Document Body"
         buf: List[str] = []
         for p in doc.paragraphs:
@@ -131,6 +162,7 @@ def extract_document(name: str, data: bytes) -> Dict:
                     segments.append({"page": 1, "section": current_section, "content_type": "text", "text": clean(" ".join(buf))})
                     buf = []
                 current_section = t[:80]
+                buf.append(t)
             else:
                 buf.append(t)
         if buf:
@@ -168,7 +200,7 @@ def extract_document(name: str, data: bytes) -> Dict:
         try:
             prs = Presentation(io.BytesIO(data))
         except Exception as exc:
-            raise ValueError(f"Invalid or corrupted PPTX file: {exc}") from exc
+            raise ValueError("Invalid or corrupted PPTX file.") from exc
         for idx, slide in enumerate(prs.slides, 1):
             slide_title = f"Slide {idx}"
             if slide.shapes.title and slide.shapes.title.text.strip():
@@ -202,21 +234,29 @@ def extract_document(name: str, data: bytes) -> Dict:
     if ext == ".xlsx":
         import openpyxl
         try:
-            wb = openpyxl.load_workbook(io.BytesIO(data), data_only=False)
+            wb = openpyxl.load_workbook(io.BytesIO(data), data_only=False, read_only=True, keep_links=False)
         except Exception as exc:
-            raise ValueError(f"Invalid or corrupted XLSX file: {exc}") from exc
-        for s_idx, sheet_name in enumerate(wb.sheetnames, 1):
-            ws = wb[sheet_name]
-            rows = []
-            for row in ws.iter_rows(values_only=True):
-                vals = [str(c) if c is not None else "" for c in row]
-                if any(v.strip() for v in vals):
-                    rows.append(" | ".join(vals))
-            sheet_txt = clean("\n".join(rows))
-            if sheet_txt:
-                segments.append({"page": s_idx, "section": f"Sheet: {sheet_name}", "content_type": "table", "text": sheet_txt})
-        full_text = "\n".join(s["text"] for s in segments)
-        return {"text": full_text, "pages": len(wb.sheetnames), "segments": segments, "type": "XLSX"}
+            raise ValueError("Invalid or corrupted XLSX file.") from exc
+        try:
+            if len(wb.sheetnames) > 30:
+                raise ValueError("Spreadsheet exceeds 30 sheets.")
+            total_cells = 0
+            for s_idx, sheet_name in enumerate(wb.sheetnames, 1):
+                ws = wb[sheet_name]
+                if (ws.max_row or 0) > 5000 or (ws.max_column or 0) > 100:
+                    raise ValueError("Spreadsheet exceeds row or column limits.")
+                for row_no, row in enumerate(ws.iter_rows(values_only=True), 1):
+                    total_cells += len(row)
+                    if row_no > 5000 or len(row) > 100 or total_cells > 100_000:
+                        raise ValueError("Spreadsheet exceeds extraction limits.")
+                    vals = [str(c)[:1000] if c is not None else "" for c in row]
+                    if any(v.strip() for v in vals):
+                        segments.append({"page": s_idx, "section": f"Sheet: {sheet_name} · Row {row_no}",
+                                         "content_type": "table", "text": " | ".join(vals)})
+            return {"text": "\n".join(s["text"] for s in segments), "pages": len(wb.sheetnames),
+                    "segments": segments, "type": "XLSX"}
+        finally:
+            wb.close()
 
     if ext == ".csv":
         raw = data.decode("utf-8", errors="ignore")

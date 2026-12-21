@@ -138,7 +138,7 @@ async def app(scope, receive, send):
     headers = dict(scope.get("headers", []))
     if path == "/api/health" and method == "GET":
         # Readiness must never count somebody's documents or create a guest.
-        return await JSONResponse({"status": "ok", "guest": True})(scope, receive, send)
+        return await JSONResponse({"status": "ok", "guest": True}, headers={"Cache-Control":"no-store"})(scope, receive, send)
 
     api = path == "/api" or path.startswith("/api/")
     # Browser requests must be same-origin. No cross-site writes or data reads.
@@ -159,6 +159,12 @@ async def app(scope, receive, send):
     async def wrapped_send(message):
         if message["type"] == "http.response.start":
             response_headers = list(message.get("headers", []))
+            response_headers.extend([
+                (b"x-content-type-options", b"nosniff"),
+                (b"referrer-policy", b"no-referrer"),
+                (b"x-frame-options", b"DENY"),
+                (b"content-security-policy", b"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"),
+            ])
             if api or setup:
                 response_headers = [(k, v) for k, v in response_headers if k.lower() != b"cache-control"]
                 response_headers.append((b"cache-control", b"private, no-store"))

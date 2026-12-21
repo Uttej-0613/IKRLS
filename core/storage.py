@@ -1,5 +1,6 @@
 from __future__ import annotations
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -9,15 +10,20 @@ class Storage:
 
     def __init__(self, db_path: str | Path | None = None):
         base = Path(__file__).resolve().parent.parent / "data"
-        base.mkdir(parents=True, exist_ok=True)
         self.db_path = Path(db_path) if db_path else base / "ikrls.db"
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+    @contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=5)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def init_db(self) -> None:
         with self._connect() as conn:
@@ -58,6 +64,9 @@ class Storage:
                 conn.execute("ALTER TABLE chunks ADD COLUMN section TEXT NOT NULL DEFAULT 'Document'")
             if "content_type" not in chunk_cols:
                 conn.execute("ALTER TABLE chunks ADD COLUMN content_type TEXT NOT NULL DEFAULT 'text'")
+
+            conn.execute("CREATE INDEX IF NOT EXISTS ix_chunks_source ON chunks(source)")
+            conn.execute("CREATE INDEX IF NOT EXISTS ix_documents_doc_id ON documents(doc_id)")
 
     def has_doc_id(self, doc_id: str) -> str | None:
         if not doc_id:
@@ -103,14 +112,26 @@ class Storage:
             )
 
     def delete_document(self, name: str) -> bool:
+        import json
+        self.init_chat_tables()
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM documents WHERE name = ?", (name,))
+            if cur.rowcount:
+                for chat in conn.execute("SELECT id, attached_docs FROM conversations").fetchall():
+                    docs = json.loads(chat["attached_docs"])
+                    if name in docs:
+                        conn.execute("""UPDATE conversations SET attached_docs = ?,
+                            context_start = COALESCE((SELECT MAX(id) FROM messages WHERE conversation_id = conversations.id),0)
+                            WHERE id = ?""", (json.dumps([d for d in docs if d != name]), chat["id"]))
             return cur.rowcount > 0
 
     def clear_all(self) -> None:
+        self.init_chat_tables()
         with self._connect() as conn:
             conn.execute("DELETE FROM chunks")
             conn.execute("DELETE FROM documents")
+            conn.execute("""UPDATE conversations SET attached_docs = '[]',
+                context_start = COALESCE((SELECT MAX(id) FROM messages WHERE conversation_id = conversations.id),0)""")
 
     def load_all_documents(self) -> Dict[str, Dict[str, Any]]:
         with self._connect() as conn:
@@ -160,6 +181,7 @@ class Storage:
                     pinned INTEGER NOT NULL DEFAULT 0,
                     archived INTEGER NOT NULL DEFAULT 0,
                     group_name TEXT NOT NULL DEFAULT 'General',
+                    context_start INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                 )
@@ -178,6 +200,11 @@ class Storage:
                 )
                 """
             )
+
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(conversations)")}
+            if "context_start" not in cols:
+                conn.execute("ALTER TABLE conversations ADD COLUMN context_start INTEGER NOT NULL DEFAULT 0")
+            conn.execute("CREATE INDEX IF NOT EXISTS ix_messages_conversation ON messages(conversation_id, id)")
 
     def list_conversations(self) -> List[Dict[str, Any]]:
         import json
@@ -225,6 +252,7 @@ class Storage:
             ).fetchall()
         return {
             "id": r["id"],
+            "context_start": r["context_start"],
             "title": r["title"],
             "mode": r["mode"],
             "attached_docs": json.loads(r["attached_docs"] or "[]"),
@@ -264,6 +292,10 @@ class Storage:
             updates.append("updated_at = datetime('now')")
             values.append(cid)
             with self._connect() as conn:
+                if fields.get("attached_docs") is not None:
+                    old = conn.execute("SELECT attached_docs FROM conversations WHERE id = ?", (cid,)).fetchone()
+                    if old and set(json.loads(old["attached_docs"])) != set(fields["attached_docs"]):
+                        updates.append("context_start = COALESCE((SELECT MAX(id) FROM messages WHERE conversation_id = conversations.id), 0)")
                 conn.execute(f"UPDATE conversations SET {', '.join(updates)} WHERE id = ?", values)
         return self.get_conversation(cid)
 
@@ -282,3 +314,34 @@ class Storage:
                 (cid, role, text, json.dumps(sources or [])),
             )
             conn.execute("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?", (cid,))
+
+
+    def add_exchange(self, cid, question, answer, sources, auto_title=None):
+        """Persist both turns and optional title in one transaction."""
+        import json
+        self.init_chat_tables()
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT INTO messages (conversation_id, role, text, sources) VALUES (?, ?, ?, ?)",
+                [(cid, "user", question, "[]"), (cid, "ai", answer, json.dumps(sources))],
+            )
+            if auto_title:
+                conn.execute("UPDATE conversations SET title = ?, updated_at = datetime('now') WHERE id = ?", (auto_title, cid))
+            else:
+                conn.execute("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?", (cid,))
+
+    def regenerate_exchange(self, cid, message_id, answer, sources):
+        import json
+        with self._connect() as conn:
+            last = conn.execute("SELECT id, role FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 1", (cid,)).fetchone()
+            if not last or last["id"] != message_id or last["role"] != "ai":
+                return False
+            conn.execute("UPDATE messages SET text = ?, sources = ? WHERE conversation_id = ? AND id = ?", (answer, json.dumps(sources), cid, message_id))
+            conn.execute("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?", (cid,))
+            return True
+
+    def reset_workspace(self):
+        self.init_chat_tables()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM conversations")
+            conn.execute("DELETE FROM documents")

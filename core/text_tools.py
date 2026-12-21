@@ -121,6 +121,7 @@ def make_quiz(text: str, n: int = 7) -> List[Dict]:
                 "options": options,
                 "answer": answer,
                 "explanation": s,
+                "difficulty": "easy",
             }
         )
         if len(result) >= n:
@@ -143,20 +144,16 @@ def make_flashcards(text: str, n: int = 8) -> List[Dict]:
 
 
 def make_true_false(text: str, n: int = 6) -> List[Dict]:
-    sents = sentences(text)
-    items: List[Dict] = []
-    for idx, s in enumerate(sents):
-        if idx % 2 == 0:
-            items.append({"statement": s, "answer": True, "explanation": "Directly supported by the document."})
+    # True/false offline exercise assesses recall of a quoted statement.
+    # Negated variants are labeled as NOT matching the excerpt, rather than
+    # asserting general-world falsehood.
+    items = []
+    for i, sentence in enumerate(sentences(text)[:n]):
+        if i % 2:
+            items.append({"statement": f'The document does not state: "{sentence}"',
+                          "answer": False, "explanation": f'The document explicitly states: "{sentence}"'})
         else:
-            words = [w for w in re.findall(r"\b[A-Za-z][A-Za-z-]{5,}\b", s) if w.lower() not in STOP]
-            if not words:
-                continue
-            target = max(words, key=len)
-            negated = re.sub(rf"\b{re.escape(target)}\b", "unrelated_concept", s, count=1)
-            items.append({"statement": negated, "answer": False, "explanation": f"Original text states: {s}"})
-        if len(items) >= n:
-            break
+            items.append({"statement": sentence, "answer": True, "explanation": "Matches the document wording."})
     return items
 
 
@@ -228,17 +225,15 @@ def make_revision_plan(doc_names: List[str]) -> List[Dict]:
 
 
 def evaluate_student_answer(user_answer: str, reference_text: str) -> Dict:
-    ref_terms = {w.lower() for w in re.findall(r"\b[a-zA-Z]{4,}\b", reference_text) if w.lower() not in STOP}
-    ans_terms = {w.lower() for w in re.findall(r"\b[a-zA-Z]{4,}\b", user_answer) if w.lower() not in STOP}
-    if not ref_terms:
-        return {"score": 0, "feedback": "No reference content available to evaluate against.", "matched_concepts": []}
-    matched = sorted(ref_terms & ans_terms)
-    ratio = min(1.0, len(matched) / max(1, min(10, len(ref_terms))))
-    score = round(ratio * 100)
-    if score >= 70:
-        feedback = "Strong answer! You covered the key concepts accurately."
-    elif score >= 40:
-        feedback = "Good attempt. Include a few more specific terms from the source material."
-    else:
-        feedback = "Needs improvement. Review the key definitions and concepts in the document."
-    return {"score": score, "feedback": feedback, "matched_concepts": matched[:10]}
+    from .retriever import terms
+    answer_terms = set(terms(user_answer))
+    reference = [set(terms(s)) for s in sentences(reference_text)]
+    reference = [r for r in reference if r] or [set(terms(reference_text))]
+    best = max(reference, key=lambda r: len(r & answer_terms) / max(1, len(r | answer_terms)))
+    matched = best & answer_terms
+    precision = len(matched) / max(1, len(answer_terms))
+    recall = len(matched) / max(1, len(best))
+    score = round(100 * 2 * precision * recall / max(.000001, precision + recall))
+    return {"score": score, "feedback": "This is an approximate term-overlap estimate against the closest excerpt, not a correctness grade. Review the source and your reasoning.",
+            "assessment_type": "lexical_overlap", "matched_concepts": sorted(matched)[:12],
+            "missing_concepts": sorted(best - answer_terms)[:12]}

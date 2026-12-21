@@ -1,6 +1,5 @@
 from __future__ import annotations
 import hashlib
-import re
 import io
 import zipfile
 from pathlib import Path
@@ -22,6 +21,7 @@ from .text_tools import (
     evaluate_student_answer,
 )
 from .comparison import compare_texts
+from . import tutor
 
 
 class IKRLSApp:
@@ -65,7 +65,7 @@ class IKRLSApp:
                     self._check_public_upload(safe_name, data)
                 doc_id = hashlib.sha256(data).hexdigest()[:16]
                 existing = self.storage.has_doc_id(doc_id)
-                if existing and existing != safe_name:
+                if existing:
                     results.append(
                         {
                             "name": safe_name,
@@ -76,7 +76,9 @@ class IKRLSApp:
                     )
                     continue
 
-                info = extract_document(safe_name, data)
+                if safe_name in self.documents:
+                    raise ValueError("A different document already uses this filename. Rename the upload or delete the old document.")
+                info = extract_document(safe_name, data, public_limits=self.public_limits)
                 text = info["text"].strip()
                 if self.public_limits:
                     other_chars = sum(len(d["text"]) for name, d in self.documents.items() if name != safe_name)
@@ -89,6 +91,8 @@ class IKRLSApp:
                     {"page": 1, "section": "Document", "content_type": "text", "text": text}
                 ]
                 raw_chunks = chunk_segments(segments)
+                if self.public_limits and len(raw_chunks) > 1800:
+                    raise ValueError("Document exceeds 1,800 searchable sections; split the file.")
                 doc_chunks = [
                     {
                         "source": safe_name,
@@ -121,10 +125,13 @@ class IKRLSApp:
                         "pages": info.get("pages", 1),
                         "type": info.get("type", "unknown"),
                         "status": "ok",
+                        "warnings": info.get("warnings", []),
                     }
                 )
-            except Exception as exc:
+            except ValueError as exc:
                 results.append({"name": safe_name, "status": "error", "error": str(exc)})
+            except Exception:
+                results.append({"name": safe_name, "status": "error", "error": "Could not safely process this document."})
         self.retriever.fit(self.chunks)
         return results
 
@@ -149,104 +156,11 @@ class IKRLSApp:
     def search(self, query: str, k: int = 5, sources: list[str] | None = None):
         return self.retriever.search(query, k, sources=sources)
 
-    def answer(self, question: str, k: int = 6, mode: str = "Detailed Learning", history=None, sources: list[str] | None = None):
-        hits = self.search(question, k, sources=sources)
-        if not hits:
-            return {
-                "answer": (
-                    "### Insufficient Context\n"
-                    "I could not find supporting information for this question in the uploaded documents. "
-                    "Please upload relevant study material or rephrase your question."
-                ),
-                "mode": mode,
-                "sources": [],
-            }
-
-        q_words = set(re.findall(r"\b[a-zA-Z]{3,}\b", question.lower()))
-        candidates = []
-        seen_sents = set()
-        for hit in hits:
-            for sentence in re.split(r"(?<=[.!?])\s+", hit["text"]):
-                s_clean = sentence.strip()
-                if len(s_clean) < 15 or s_clean.lower() in seen_sents:
-                    continue
-                seen_sents.add(s_clean.lower())
-                words = set(re.findall(r"\b[a-zA-Z]{3,}\b", s_clean.lower()))
-                overlap = len(q_words & words)
-                candidates.append((overlap, hit["score"], s_clean))
-
-        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        selected = [x[2] for x in candidates[:6]] or [hits[0]["text"]]
-        core_text = " ".join(selected)
-        bullets = "\n".join(f"- {s}" for s in selected[:4])
-        src_list = ", ".join(sorted({f"{h['source']} (Page {h.get('page', 1)})" for h in hits[:3]}))
-
-        m = mode.lower()
-        if "simple" in m:
-            formatted = (
-                f"### Topic\n{question}\n\n"
-                f"### Simple meaning\n{selected[0]}\n\n"
-                f"### Important points\n{bullets}\n\n"
-                f"### Source\n{src_list}"
-            )
-        elif "exam" in m:
-            formatted = (
-                f"### Topic\n{question}\n\n"
-                f"### 2-Mark Definition\n{selected[0]}\n\n"
-                f"### 5-Mark / 10-Mark Explanation\n{core_text}\n\n"
-                f"### Key Points to Write\n{bullets}\n\n"
-                f"### Source\n{src_list}"
-            )
-        elif "quick" in m or "revision" in m:
-            formatted = (
-                f"### Quick Revision: {question}\n\n"
-                f"### Key Takeaways\n{bullets}\n\n"
-                f"### Source\n{src_list}"
-            )
-        elif "step" in m:
-            steps = "\n".join(f"{i+1}. {s}" for i, s in enumerate(selected[:5]))
-            formatted = (
-                f"### Step-by-Step Learning: {question}\n\n"
-                f"### How it works\n{steps}\n\n"
-                f"### Source\n{src_list}"
-            )
-        elif "compare" in m:
-            formatted = (
-                f"### Concept Comparison: {question}\n\n"
-                f"### Key Points from Sources\n{bullets}\n\n"
-                f"### Source\n{src_list}"
-            )
-        elif "example" in m:
-            formatted = (
-                f"### Example-Based Learning: {question}\n\n"
-                f"### Concept\n{selected[0]}\n\n"
-                f"### Grounded Context & Examples\n{core_text}\n\n"
-                f"### Source\n{src_list}"
-            )
-        elif "doubt" in m:
-            formatted = (
-                f"### Doubt Clarification: {question}\n\n"
-                f"### Clear Explanation\n{core_text}\n\n"
-                f"### Key Facts to Remember\n{bullets}\n\n"
-                f"### Source\n{src_list}"
-            )
-        elif "teach" in m:
-            formatted = (
-                f"### Mini-Lesson: {question}\n\n"
-                f"### Explanation\n{core_text}\n\n"
-                f"### Check Yourself\nCan you summarize the main idea of '{selected[0][:80]}...' in your own words?\n\n"
-                f"### Source\n{src_list}"
-            )
-        else:  # Detailed Learning
-            formatted = (
-                f"### Topic\n{question}\n\n"
-                f"### Simple meaning\n{selected[0]}\n\n"
-                f"### Detailed explanation\n{core_text}\n\n"
-                f"### Important points\n{bullets}\n\n"
-                f"### Source\n{src_list}"
-            )
-
-        return {"answer": formatted, "mode": mode, "sources": hits}
+    def answer(self, question: str, k: int = 6, mode: str = "Detailed Learning", history=None,
+               sources: list[str] | None = None, knowledge_mode="pdf_general", allow_external_ai=False):
+        search_query = tutor.contextual_question(question, history)
+        hits = self.search(search_query, k, sources=sources)
+        return tutor.answer(question, search_query, hits, mode, knowledge_mode, allow_external_ai, history)
 
     def summarize(self, text: str, length: str = "medium"):
         return summarize_text(text, length=length)

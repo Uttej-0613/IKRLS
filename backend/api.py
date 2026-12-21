@@ -3,20 +3,22 @@ from pathlib import Path
 from contextvars import ContextVar
 from threading import Lock
 from starlette.concurrency import run_in_threadpool
-from typing import List
+from typing import List, Literal
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from core.engine import IKRLSApp
+from core.tutor import provider_available
+from core.study_ai import generate as generate_study
 
 MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB
 
-app = FastAPI(title="IKRLS API", version="2.1.0")
+app = FastAPI(title="IKRLS API", version="3.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -44,26 +46,32 @@ engine = _EngineProxy()
 
 
 class Query(BaseModel):
-    question: str
-    k: int = 6
-    mode: str = "Detailed Learning"
+    question: str = Field(min_length=1, max_length=2000)
+    k: int = Field(default=6, ge=1, le=12)
+    mode: str = Field(default="Detailed Learning", max_length=80)
+    sources: list[str] | None = Field(default=None, max_length=50)
+    knowledge_mode: Literal["pdf_only", "pdf_general"] = "pdf_general"
+    allow_external_ai: bool = False
 
 
 class EvaluateRequest(BaseModel):
-    documents: List[str]
-    user_answer: str
+    documents: List[str] = Field(max_length=50)
+    user_answer: str = Field(min_length=1, max_length=8000)
+    question: str | None = Field(default=None, max_length=2000)
+    allow_external_ai: bool = False
 
 
 class LearningRequest(BaseModel):
-    documents: List[str]
-    mode: str
-    quiz_count: int = 10
-    length: str = "medium"
+    documents: List[str] = Field(max_length=50)
+    mode: str = Field(max_length=80)
+    quiz_count: int = Field(default=10, ge=1, le=20)
+    length: Literal["short", "medium", "long"] = "medium"
+    allow_external_ai: bool = False
 
 
 class CompareRequest(BaseModel):
-    left: str
-    right: str
+    left: str = Field(max_length=255)
+    right: str = Field(max_length=255)
 
 
 @app.get("/api/health")
@@ -73,6 +81,20 @@ def health():
         "documents": len(engine.documents),
         "chunks": len(engine.chunks),
     }
+
+
+@app.get("/api/capabilities")
+def capabilities():
+    return {"version":"3.0.0", "ai_tutor_configured": provider_available(), "knowledge_modes": ["pdf_only", "pdf_general"],
+            "external_ai_opt_in_required": True, "retrieval": "lexical hybrid + optional local semantic",
+            "study_tools": "extractive practice with optional AI generation"}
+
+def check_sources(sources):
+    if sources is not None:
+        if any(s not in engine.documents for s in sources):
+            raise HTTPException(400, "One or more selected documents are unavailable.")
+        return list(dict.fromkeys(sources))
+    return None
 
 
 @app.get("/api/documents")
@@ -100,7 +122,10 @@ async def upload(files: List[UploadFile] = File(...)):
     limit = 5 * 1024 * 1024 if public else MAX_FILE_SIZE_BYTES
     results = []
     for f in files:
-        data = await f.read(limit + 1)
+        try:
+            data = await f.read(limit + 1)
+        finally:
+            await f.close()
         if len(data) > limit:
             results.append(
                 {
@@ -144,66 +169,68 @@ def reindex_documents():
 def answer(payload: Query):
     if not payload.question.strip():
         raise HTTPException(400, "Question is required")
-    return engine.answer(payload.question, max(1, min(payload.k, 10)), mode=payload.mode)
+    return engine.answer(payload.question, min(payload.k, 10), mode=payload.mode, sources=check_sources(payload.sources), knowledge_mode=payload.knowledge_mode, allow_external_ai=payload.allow_external_ai)
 
 
 @app.post("/api/search")
 def search(payload: Query):
     if not payload.question.strip():
         raise HTTPException(400, "Search query is required")
-    return {"results": engine.search(payload.question, max(1, min(payload.k, 12)))}
+    return {"results": engine.search(payload.question, payload.k, sources=check_sources(payload.sources))}
 
 
 @app.post("/api/learning")
 def learning(payload: LearningRequest):
-    selected = [d for d in payload.documents if d in engine.documents]
+    selected = check_sources(payload.documents)
     if not selected:
         raise HTTPException(400, "Select at least one document")
     text = "\n\n".join(engine.documents[d]["text"] for d in selected)
     mode = payload.mode.lower()
-    if mode == "summary":
-        return {
-            "mode": "Summary",
-            "documents": selected,
-            "result": engine.summarize(text, length=payload.length),
-        }
-    if mode == "topics":
-        return {
-            "mode": "Topics",
-            "documents": selected,
-            "result": engine.extract_topics(text),
-        }
-    if mode == "quiz":
-        return {
-            "mode": "Quiz",
-            "documents": selected,
-            "result": engine.generate_quiz(text, n=max(1, min(payload.quiz_count, 20))),
-        }
-    if mode == "flashcards":
-        return {"mode": "Flashcards", "documents": selected, "result": engine.generate_flashcards(text)}
-    if mode == "truefalse":
-        return {"mode": "TrueFalse", "documents": selected, "result": engine.generate_true_false(text)}
-    if mode == "fillblanks":
-        return {"mode": "FillBlanks", "documents": selected, "result": engine.generate_fill_blanks(text)}
-    if mode == "glossary":
-        return {"mode": "Glossary", "documents": selected, "result": engine.generate_glossary(text)}
-    if mode == "formulas":
-        return {"mode": "Formulas", "documents": selected, "result": engine.generate_formulas(text)}
-    if mode == "importantquestions":
-        return {"mode": "ImportantQuestions", "documents": selected, "result": engine.generate_important_questions(text)}
-    if mode == "revisionplan":
-        return {"mode": "RevisionPlan", "documents": selected, "result": engine.generate_revision_plan(selected)}
-    raise HTTPException(400, "Unsupported learning mode")
+    labels = {"summary":"Summary","topics":"Topics","quiz":"Quiz","flashcards":"Flashcards",
+              "truefalse":"TrueFalse","fillblanks":"FillBlanks","glossary":"Glossary","formulas":"Formulas",
+              "importantquestions":"ImportantQuestions","revisionplan":"RevisionPlan"}
+    if mode not in labels:
+        raise HTTPException(400, "Unsupported learning mode")
+    generated = generate_study(mode, engine.chunks, selected, count=payload.quiz_count, length=payload.length,
+                               allow_external_ai=payload.allow_external_ai)
+    if generated:
+        return {"mode":labels[mode], "documents":selected, **generated}
+    operations = {
+        "summary":lambda:engine.summarize(text,length=payload.length),
+        "topics":lambda:engine.extract_topics(text),
+        "quiz":lambda:engine.generate_quiz(text,n=payload.quiz_count),
+        "flashcards":lambda:engine.generate_flashcards(text),
+        "truefalse":lambda:engine.generate_true_false(text),
+        "fillblanks":lambda:engine.generate_fill_blanks(text),
+        "glossary":lambda:engine.generate_glossary(text),
+        "formulas":lambda:engine.generate_formulas(text),
+        "importantquestions":lambda:engine.generate_important_questions(text),
+        "revisionplan":lambda:engine.generate_revision_plan(selected),
+    }
+    return {"mode":labels[mode], "documents":selected, "result":operations[mode](),
+            "generation_type":"extractive_practice",
+            "coverage_notice":"Offline extractive practice, not AI-generated or expert-validated."}
+
 
 
 @app.post("/api/evaluate")
 def evaluate(payload: EvaluateRequest):
-    selected = [d for d in payload.documents if d in engine.documents]
+    selected = check_sources(payload.documents)
     if not selected:
         raise HTTPException(400, "Select at least one document")
     if not payload.user_answer.strip():
         raise HTTPException(400, "Answer text is required")
     text = "\n\n".join(engine.documents[d]["text"] for d in selected)
+    generated = generate_study("evaluate", engine.chunks, selected, count=1, question=payload.question,
+                               user_answer=payload.user_answer, allow_external_ai=payload.allow_external_ai)
+    if generated:
+        return {**generated["result"], "sources":generated["sources"]}
+    if payload.question:
+        hits = engine.search(payload.question, 3, sources=selected)
+        if not hits:
+            return {"score":0,"feedback":"No evidence found for this question; no grade can be assigned.",
+                    "assessment_type":"ungraded","matched_concepts":[],"missing_concepts":[]}
+        text = "\n".join(h["text"] for h in hits)
     return engine.evaluate_answer(payload.user_answer, text)
 
 
@@ -224,24 +251,26 @@ import uuid
 
 
 class ConversationCreate(BaseModel):
-    title: str = "New Study Chat"
-    mode: str = "Detailed Learning"
-    attached_docs: List[str] = []
+    title: str = Field(default="New Study Chat", max_length=120)
+    mode: str = Field(default="Detailed Learning", max_length=80)
+    attached_docs: List[str] | None = Field(default=None, max_length=50)
 
 
 class ConversationUpdate(BaseModel):
-    title: str | None = None
-    mode: str | None = None
-    attached_docs: List[str] | None = None
+    title: str | None = Field(default=None, max_length=120)
+    mode: str | None = Field(default=None, max_length=80)
+    attached_docs: List[str] | None = Field(default=None, max_length=50)
     pinned: bool | None = None
     archived: bool | None = None
-    group_name: str | None = None
+    group_name: str | None = Field(default=None, max_length=80)
 
 
 class ChatMessageRequest(BaseModel):
-    question: str
-    k: int = 6
-    mode: str | None = None
+    question: str = Field(min_length=1, max_length=2000)
+    k: int = Field(default=6, ge=1, le=10)
+    mode: str | None = Field(default=None, max_length=80)
+    knowledge_mode: Literal["pdf_only", "pdf_general"] = "pdf_general"
+    allow_external_ai: bool = False
 
 
 @app.get("/api/documents/{name}/content")
@@ -274,7 +303,7 @@ def create_conversation(payload: ConversationCreate):
         cid=cid,
         title=payload.title,
         mode=payload.mode,
-        attached_docs=payload.attached_docs,
+        attached_docs=check_sources(payload.attached_docs) if payload.attached_docs is not None else list(engine.documents),
     )
 
 
@@ -292,7 +321,7 @@ def update_conversation(cid: str, payload: ConversationUpdate):
         cid,
         title=payload.title,
         mode=payload.mode,
-        attached_docs=payload.attached_docs,
+        attached_docs=check_sources(payload.attached_docs),
         pinned=payload.pinned,
         archived=payload.archived,
         group_name=payload.group_name,
@@ -321,16 +350,45 @@ def post_chat_message(cid: str, payload: ChatMessageRequest):
         raise HTTPException(400, "Question is required")
 
     mode = payload.mode or conv["mode"]
-    attached = conv["attached_docs"] or None
-
-    engine.storage.add_message(cid, "user", q, [])
-    if conv["title"] == "New Study Chat" and not conv["messages"]:
-        auto_title = q[:42] + ("..." if len(q) > 42 else "")
-        engine.storage.update_conversation(cid, title=auto_title)
-
-    ans = engine.answer(q, k=max(1, min(payload.k, 10)), mode=mode, sources=attached)
-    engine.storage.add_message(cid, "ai", ans["answer"], ans["sources"])
+    # An empty selection is explicitly empty, never all workspace documents.
+    attached = [d for d in conv["attached_docs"] if d in engine.documents]
+    history = [m for m in conv["messages"] if m["id"] > conv.get("context_start", 0)]
+    ans = engine.answer(q, k=payload.k, mode=mode, sources=attached, history=history,
+                        knowledge_mode=payload.knowledge_mode, allow_external_ai=payload.allow_external_ai)
+    auto_title = q[:42] + ("..." if len(q) > 42 else "") if conv["title"] == "New Study Chat" and not conv["messages"] else None
+    engine.storage.add_exchange(cid, q, ans["answer"], ans["sources"], auto_title)
     return engine.storage.get_conversation(cid)
+
+
+class RegenerateRequest(BaseModel):
+    knowledge_mode: Literal["pdf_only", "pdf_general"] = "pdf_general"
+    allow_external_ai: bool = False
+
+
+@app.post("/api/conversations/{cid}/regenerate")
+def regenerate(cid: str, payload: RegenerateRequest):
+    conv = engine.storage.get_conversation(cid)
+    if not conv:
+        raise HTTPException(404, "Conversation not found")
+    msgs = conv["messages"]
+    if len(msgs) < 2 or msgs[-2]["role"] != "user" or msgs[-1]["role"] != "ai":
+        raise HTTPException(409, "No completed answer to regenerate")
+    if msgs[-2]["id"] <= conv.get("context_start", 0):
+        raise HTTPException(409, "Document selection changed; ask a new question.")
+    attached = [d for d in conv["attached_docs"] if d in engine.documents]
+    history = [m for m in msgs[:-2] if m["id"] > conv.get("context_start", 0)]
+    ans = engine.answer(msgs[-2]["text"], mode=conv["mode"], sources=attached, history=history,
+                        knowledge_mode=payload.knowledge_mode, allow_external_ai=payload.allow_external_ai)
+    if not engine.storage.regenerate_exchange(cid, msgs[-1]["id"], ans["answer"], ans["sources"]):
+        raise HTTPException(409, "Conversation changed; refresh and retry.")
+    return engine.storage.get_conversation(cid)
+
+
+@app.delete("/api/workspace")
+def reset_workspace():
+    engine.storage.reset_workspace()
+    engine.reindex()
+    return {"status": "cleared"}
 
 
 # Serve the production React build from the same FastAPI origin (must be last).

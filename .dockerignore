@@ -1,0 +1,15 @@
+.git
+.github
+**/__pycache__
+**/node_modules
+**/dist
+.venv
+venv
+data
+.env
+.env.*
+*.db
+*.sqlite*
+tests
+evaluation
+docs

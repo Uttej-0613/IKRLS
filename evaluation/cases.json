@@ -1,0 +1,30 @@
+{
+  "passages": [
+    {"source":"biology.pdf","page":1,"section":"Photosynthesis","text":"Photosynthesis converts light energy into chemical energy. Chlorophyll absorbs sunlight in chloroplasts. Light reactions generate ATP and NADPH."},
+    {"source":"biology.pdf","page":2,"section":"Calvin cycle","text":"The Calvin cycle fixes carbon dioxide using ATP and NADPH from light reactions. Rubisco catalyzes carbon fixation. Sugar synthesis depends on these products."},
+    {"source":"biology.pdf","page":3,"section":"Cell respiration","text":"Cellular respiration breaks down glucose to release ATP. Glycolysis occurs in the cytoplasm, and aerobic respiration involves mitochondria."},
+    {"source":"systems.pdf","page":1,"section":"Virtual memory","text":"Virtual memory maps logical addresses onto physical memory frames with page tables. A page fault occurs when a required page is not resident."},
+    {"source":"systems.pdf","page":2,"section":"Replacement","text":"Least recently used page replacement evicts the page that has not been accessed for the longest time. Frequent page faults may lead to thrashing."},
+    {"source":"networks.pdf","page":1,"section":"TCP","text":"TCP provides reliable ordered delivery using acknowledgements and retransmission. UDP sends independent datagrams without guaranteeing delivery."},
+    {"source":"networks.pdf","page":2,"section":"DNS","text":"DNS resolves domain names to IP addresses. Recursive resolvers query authoritative servers and cache responses until their TTL expires."},
+    {"source":"math.pdf","page":1,"section":"Newton's law","text":"Newton's second law states that net force equals mass times acceleration: F = m * a. Acceleration increases with force for constant mass."},
+    {"source":"math.pdf","page":2,"section":"Kinetic energy","text":"Kinetic energy is the energy of motion, equal to one half times mass times velocity squared. Doubling speed quadruples kinetic energy."}
+  ],
+  "cases": [
+    {"question":"What does photosynthesis convert?","expected":["biology.pdf:1"],"category":"factual"},
+    {"question":"Why does the Calvin cycle need light reactions?","expected":["biology.pdf:1","biology.pdf:2"],"category":"causal"},
+    {"question":"How does virtual memory map addresses?","expected":["systems.pdf:1"],"category":"process"},
+    {"question":"Compare TCP and UDP.","expected":["networks.pdf:1"],"category":"comparison"},
+    {"question":"What happens if the speed doubles for kinetic energy?","expected":["math.pdf:2"],"category":"hypothetical"},
+    {"question":"How do light reactions and carbon fixation relate?","expected":["biology.pdf:1","biology.pdf:2"],"category":"cross-page"},
+    {"question":"Explain DNS resolvers and cache.","expected":["networks.pdf:2"],"category":"application"},
+    {"question":"What causes thrashing and page faults?","expected":["systems.pdf:1","systems.pdf:2"],"category":"multi-page"},
+    {"question":"What is photoynthesis?","expected":["biology.pdf:1"],"category":"typo"},
+    {"question":"What is quatum chromodynamics?","expected":[],"category":"out-of-document"},
+    {"question":"What is the capital of Australia?","expected":[],"category":"out-of-document"},
+    {"question":"What is virtual memory?","expected":[],"sources":["biology.pdf"],"category":"scope isolation"},
+    {"question":"Explain this in simple words.","history":[{"role":"user","text":"How does virtual memory map addresses?"}],"expected":["systems.pdf:1"],"category":"follow-up"},
+    {"question":"What does it mean?","expected":[],"category":"ambiguous"},
+    {"question":"Why does chlorophyll manufacture TCP packets?","expected":["biology.pdf:1","networks.pdf:1"],"category":"misleading premise: evidence only"}
+  ]
+}

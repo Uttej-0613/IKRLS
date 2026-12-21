@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState, lazy, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   BookOpen, Home, MessageSquare, Files, Brain, Sparkles, Plus, Search, Sun, Moon,
@@ -6,13 +6,14 @@ import {
   Columns, FileText, Menu, X, Edit3, StickyNote, Calendar, Layers, HelpCircle
 } from 'lucide-react';
 import './styles.css';
+const StudyAnswer = lazy(() => import('./StudyAnswer.jsx'));
 
 const API = import.meta.env.VITE_API_URL || '';
 
 async function api(path, options = {}) {
   const r = await fetch(`${API}${path}`, options);
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.detail || 'Request failed');
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : (r.status === 422 ? 'Please check the input length and required fields.' : 'Request failed. Please retry.'));
   return data;
 }
 
@@ -26,6 +27,7 @@ const LEARNING_MODES = [
   'Example-Based Learning',
   'Doubt Clarification',
   'Teach Me',
+  'Beginner', 'Intermediate', 'Advanced', 'Short and Simple',
 ];
 
 const PROMPT_CARDS = [
@@ -48,6 +50,26 @@ function App() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [docs, setDocs] = useState([]);
   const [guestMode, setGuestMode] = useState(false);
+  const [aiConfigured, setAiConfigured] = useState(false);
+  const [allowAI, setAllowAI] = useState(false);
+  const [knowledgeMode, setKnowledgeMode] = useState('pdf_general');
+  const [explanationMode, setExplanationMode] = useState('Detailed Learning');
+  const [notice, setNotice] = useState('');
+  const [dragging, setDragging] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [evaluationQuestion, setEvaluationQuestion] = useState('');
+  const [evaluationAnswer, setEvaluationAnswer] = useState('');
+  const [evaluation, setEvaluation] = useState(null);
+  const [quizCount, setQuizCount] = useState(10);
+  const [summaryLength, setSummaryLength] = useState('medium');
+  const [trackProgress, setTrackProgress] = useState(() => localStorage.getItem('ikrls_track_progress') === 'yes');
+  const [progress, setProgress] = useState(() => {
+    try { return localStorage.getItem('ikrls_track_progress') === 'yes' ? JSON.parse(localStorage.getItem('ikrls_progress') || '[]') : []; }
+    catch { return []; }
+  });
+  const [reviews, setReviews] = useState({});
+  const [reviewTick, setReviewTick] = useState(0);
+
   const [conversations, setConversations] = useState([]);
   const [activeConv, setActiveConv] = useState(null);
   const [chatSearch, setChatSearch] = useState('');
@@ -80,6 +102,21 @@ function App() {
   const [globalQuery, setGlobalQuery] = useState('');
 
   const chatEndRef = useRef(null);
+  useEffect(() => {
+    localStorage.setItem('ikrls_track_progress', trackProgress ? 'yes' : 'no');
+    if (trackProgress) localStorage.setItem('ikrls_progress', JSON.stringify(progress.slice(-100)));
+    else localStorage.removeItem('ikrls_progress');
+  }, [trackProgress, progress]);
+  useEffect(() => {
+    if (page !== 'study') return undefined;
+    const id = setInterval(() => setReviewTick(x => x + 1), 1000);
+    return () => clearInterval(id);
+  }, [page]);
+  const externalConsent = <label className="ai-consent">
+    <input type="checkbox" checked={allowAI} disabled={!aiConfigured || loading} onChange={e => setAllowAI(e.target.checked)} />
+    {aiConfigured ? 'Allow AI provider to receive selected excerpts and questions' : 'AI provider not configured — evidence-only mode'}
+  </label>;
+
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -114,6 +151,7 @@ function App() {
   useEffect(() => {
     refreshAll();
     api('/api/health').then((health) => setGuestMode(health.guest === true)).catch(() => {});
+    api('/api/capabilities').then(c => setAiConfigured(c.ai_tutor_configured === true)).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -121,15 +159,17 @@ function App() {
   }, [activeConv?.messages?.length]);
 
   const startNewChat = async (initialDocs = []) => {
+    if (loading) return;
     setError('');
     try {
       const conv = await api('/api/conversations', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: 'New Study Chat', mode: 'Detailed Learning', attached_docs: initialDocs }),
+        body: JSON.stringify({ title: 'New Study Chat', mode: explanationMode, attached_docs: initialDocs.length ? initialDocs : docs.map(d => d.name) }),
       });
       setConversations((prev) => [conv, ...prev]);
       setActiveConv(conv);
+      setExplanationMode(conv.mode);
       setPage('chat');
       setMobileOpen(false);
     } catch (e) {
@@ -138,10 +178,12 @@ function App() {
   };
 
   const openConversation = async (cid) => {
+    if (loading) return;
     setError('');
     try {
       const conv = await api(`/api/conversations/${cid}`);
       setActiveConv(conv);
+      setExplanationMode(conv.mode);
       setPage('chat');
       setMobileOpen(false);
     } catch (e) {
@@ -150,6 +192,7 @@ function App() {
   };
 
   const updateConv = async (cid, patch) => {
+    if (loading) return;
     try {
       const updated = await api(`/api/conversations/${cid}`, {
         method: 'PATCH',
@@ -164,6 +207,7 @@ function App() {
   };
 
   const removeConv = async (cid) => {
+    if (loading) return;
     try {
       await api(`/api/conversations/${cid}`, { method: 'DELETE' });
       setConversations((prev) => prev.filter((c) => c.id !== cid));
@@ -178,22 +222,25 @@ function App() {
     if (!q || loading) return;
     setError('');
     setLoading(true);
-    if (!textOverride) setInput('');
+    if (q.length > 2000) { setError('Questions are limited to 2,000 characters.'); setLoading(false); return; }
     try {
       let conv = activeConv;
       if (!conv) {
         conv = await api('/api/conversations', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title: 'New Study Chat', mode: 'Detailed Learning', attached_docs: [] }),
+          body: JSON.stringify({ title: 'New Study Chat', mode: explanationMode, attached_docs: docs.map(d => d.name) }),
         });
+        setActiveConv(conv);
+        setConversations(prev => [conv, ...prev]);
       }
       const updated = await api(`/api/conversations/${conv.id}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: q, k: 6, mode: conv.mode }),
+        body: JSON.stringify({ question: q, k: 8, mode: explanationMode, knowledge_mode: knowledgeMode, allow_external_ai: allowAI }),
       });
       setActiveConv(updated);
+      if (!textOverride) setInput('');
       setConversations((prev) => {
         const exists = prev.some((c) => c.id === updated.id);
         return exists ? prev.map((c) => (c.id === updated.id ? updated : c)) : [updated, ...prev];
@@ -206,29 +253,50 @@ function App() {
   };
 
   const uploadFiles = async (e) => {
-    const files = [...(e.target.files || [])];
-    if (!files.length) return;
+    const files = [...(e.dataTransfer?.files || e.target?.files || [])];
+    if (e.target?.type === 'file') e.target.value = '';
+    if (!files.length || loading) return;
     if (guestMode && (files.length > 3 || files.some(f => f.size > 5 * 1024 * 1024)
-        || files.reduce((total, f) => total + f.size, 0) > 10 * 1024 * 1024)) {
+        || files.reduce((total,f) => total + f.size, 0) > 10 * 1024 * 1024)) {
       setError('Guest upload limit: 3 files, 5 MB each, 10 MB total.');
-      e.target.value = '';
       return;
     }
-    setLoading(true);
-    setError('');
+    setUploading(true); setLoading(true); setNotice(''); setError('');
     try {
       const fd = new FormData();
-      files.forEach((f) => fd.append('files', f));
+      files.forEach(f => fd.append('files', f));
       const res = await api('/api/upload', { method: 'POST', body: fd });
-      const failed = (res.results || []).filter((r) => r.status === 'error');
-      if (failed.length) setError(failed.map((f) => `${f.name}: ${f.error}`).join(' | '));
+      const results = res.results || [];
+      const failed = results.filter(r => r.status === 'error');
+      const details = results.flatMap(r => r.status === 'duplicate' ? [r.name + ': already indexed as ' + r.duplicate_of] : (r.warnings || []));
+      if (failed.length) setError(failed.map(f => f.name + ': ' + f.error).join(' | '));
+      setNotice(results.filter(r => r.status === 'ok').length + ' document(s) indexed. ' + details.join(' · '));
       await refreshAll();
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-      e.target.value = '';
-    }
+    } catch (err) { setError(err.message); }
+    finally { setLoading(false); setUploading(false); }
+  };
+
+  const regenerate = async () => {
+    if (!activeConv || loading) return;
+    setLoading(true); setError('');
+    try {
+      const res = await api(`/api/conversations/${activeConv.id}/regenerate`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({knowledge_mode: knowledgeMode, allow_external_ai: allowAI})
+      });
+      setActiveConv(res);
+      setConversations(prev => prev.map(c => c.id === res.id ? res : c));
+    } catch(e) { setError(e.message); }
+    finally { setLoading(false); }
+  };
+
+  const resetWorkspace = async () => {
+    if (loading || !window.confirm('Delete all documents and chats from this workspace? Browser notes and progress are separate.')) return;
+    try {
+      await api('/api/workspace', {method:'DELETE'});
+      setActiveConv(null); setPreviewDoc(null); setStudyResult(null); setStudyDocs([]); setSelectedDocs([]);
+      setEvaluation(null); await refreshAll(); setNotice('Workspace cleared.');
+    } catch(e) {setError(e.message);}
   };
 
   const openReader = async (docName) => {
@@ -252,11 +320,17 @@ function App() {
     setQuizAnswers({});
     setQuizSubmitted(false);
     setFlippedCards({});
+    setReviews({});
+    setEvaluation(null);
     try {
+      if (studyMode === 'Evaluate') {
+        const res = await api('/api/evaluate', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({documents:studyDocs,question:evaluationQuestion,user_answer:evaluationAnswer,allow_external_ai:allowAI})});
+        setEvaluation(res); setStudyResult(null); return;
+      }
       const res = await api('/api/learning', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ documents: studyDocs, mode: studyMode, quiz_count: 10 }),
+        body: JSON.stringify({ documents: studyDocs, mode: studyMode, quiz_count: Number(quizCount), length: summaryLength, allow_external_ai: allowAI }),
       });
       setStudyResult(res);
     } catch (e) {
@@ -266,6 +340,20 @@ function App() {
     }
   };
 
+  const sourceList = (sources) => (sources || []).length > 0 && <div className="source-list">
+    {sources.map((source, i) => <details className="source-detail" key={source.citation_id || i}>
+      <summary>{source.citation_id ? '[' + source.citation_id + '] ' : ''}{source.source} · {source.section || 'Page ' + source.page}</summary>
+      <p>{source.quote || source.text}</p>
+      {docs.some(d => d.name === source.source) && <button className="btn-secondary" onClick={() => openReader(source.source)}>Open document</button>}
+    </details>)}
+  </div>;
+  const quizTotal = studyResult?.mode === 'Quiz' ? studyResult.result.length : 0;
+  const quizCorrect = quizTotal ? studyResult.result.filter((q,i) => quizAnswers[i] === q.answer).length : 0;
+  const submitQuiz = () => {
+    if (quizSubmitted || !quizTotal) return;
+    setQuizSubmitted(true);
+    if (trackProgress) setProgress(prev => [...prev, {date: Date.now(), correct: quizCorrect, total: quizTotal}].slice(-100));
+  };
   const filteredConvs = useMemo(() => {
     return conversations.filter((c) => {
       if (Boolean(c.archived) !== showArchived) return false;
@@ -410,11 +498,13 @@ function App() {
           </div>
         </header>
 
-        {error && <div className="banner-err">{error}</div>}
+        {error && <div className="banner-err" role="alert">{error}<button className="icon-btn" aria-label="Dismiss error" onClick={() => setError('')}><X size={14}/></button></div>}
+        {notice && <div className="banner-notice" role="status">{notice}<button className="icon-btn" aria-label="Dismiss notice" onClick={() => setNotice('')}><X size={14}/></button></div>}
+        {uploading && <div className="status-strip" role="status"><span className="spinner"/> Uploading and indexing files…</div>}
         {guestMode && (
           <div role="note" style={{ padding: '8px 16px', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
             Free guest workspace · No login required. Documents and chats expire after 30 minutes of inactivity
-            or a server restart. Up to 5 documents, 5 MB per file. Avoid uploading confidential files.
+            or a server restart. Up to 5 documents, 5 MB per file. Avoid uploading confidential files. <button className="inline-action" onClick={resetWorkspace}>Clear workspace</button>
           </div>
         )}
 
@@ -425,8 +515,8 @@ function App() {
               <div className="hero-card">
                 <h1>Ready to learn something new?</h1>
                 <p>
-                  Your knowledge. Your AI. Your learning journey. Upload your study materials, ask
-                  grounded questions, and master concepts with flashcards, summaries, and quizzes.
+                  Upload study materials, investigate concepts with traceable sources, and practice with flashcards, summaries, and quizzes.
+                  {aiConfigured ? ' AI tutoring is available with your consent.' : ' Evidence preview is active until an AI provider is configured.'}
                 </p>
                 <div className="btn-row">
                   <button className="btn-primary" onClick={() => startNewChat([])}>
@@ -445,6 +535,13 @@ function App() {
                 </div>
               </div>
 
+              <div className={'drop-zone ' + (dragging ? 'dragging' : '')}
+                onDragOver={e => {e.preventDefault(); setDragging(true);}}
+                onDragLeave={() => setDragging(false)}
+                onDrop={e => {e.preventDefault(); setDragging(false); uploadFiles(e);}}>
+                <FileText size={25}/><div><b>Drop study materials here</b><small>PDF, Word, slides, spreadsheets, notes and images</small></div>
+                <label className="btn-secondary">Browse files<input aria-label="Upload study files" type="file" multiple hidden accept=".pdf,.docx,.pptx,.xlsx,.csv,.txt,.md,.png,.jpg,.jpeg,.odt,.rtf" onChange={uploadFiles}/></label>
+              </div>
               <div className="stats-grid">
                 <div className="stat-card"><small>Uploaded Documents</small><b>{docs.length}</b></div>
                 <div className="stat-card"><small>Conversations</small><b>{conversations.length}</b></div>
@@ -505,7 +602,7 @@ function App() {
             {viewMode !== 'doc' && (
               <div className="split-pane">
                 <div className="chips">
-                  <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Attached:</span>
+                  <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Sources: {activeConv ? (!activeConv.attached_docs?.length ? 'No documents selected' : '') : 'All current documents for new chat'}</span>
                   {(activeConv?.attached_docs || []).map((name) => (
                     <span className="chip" key={name}>
                       {name}
@@ -558,7 +655,7 @@ function App() {
                   ) : (
                     activeConv.messages.map((m, i) => (
                       <div key={i} className={`msg-row ${m.role}`}>
-                        <div className="msg-bubble">{m.text}</div>
+                        <div className="msg-bubble">{m.role === 'ai' ? <Suspense fallback={<span>Rendering response…</span>}><StudyAnswer text={m.text}/></Suspense> : m.text}</div>
                         {m.role === 'ai' && (
                           <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                             <button
@@ -581,11 +678,8 @@ function App() {
                             >
                               <StickyNote size={14} />
                             </button>
-                            {(m.sources || []).slice(0, 3).map((s, si) => (
-                              <span key={si} className="chip" style={{ fontSize: '11px' }}>
-                                {s.source} · p.{s.page || 1} ({s.content_type || 'text'})
-                              </span>
-                            ))}
+                            {i === activeConv.messages.length - 1 && <button className="btn-secondary" disabled={loading} onClick={regenerate}>Regenerate</button>}
+                            {sourceList(m.sources)}
                           </div>
                         )}
                       </div>
@@ -594,9 +688,11 @@ function App() {
                   <div ref={chatEndRef} />
                 </div>
 
+                {loading && !uploading && <div className="status-strip" role="status"><span className="spinner"/>Retrieving evidence and preparing the answer…</div>}
                 <div className="composer">
                   <div className="composer-box">
                     <textarea
+                      aria-label="Question for IKRLS" maxLength={2000}
                       value={input}
                       onChange={(e) => setInput(e.target.value)}
                       onKeyDown={(e) => {
@@ -609,15 +705,20 @@ function App() {
                     />
                     <div className="composer-actions">
                       <select
-                        value={activeConv?.mode || 'Detailed Learning'}
-                        onChange={(e) => activeConv && updateConv(activeConv.id, { mode: e.target.value })}
+                        aria-label="Explanation mode" value={explanationMode}
+                        onChange={(e) => {setExplanationMode(e.target.value); if (activeConv) updateConv(activeConv.id, { mode: e.target.value });}}
                       >
                         {LEARNING_MODES.map((m) => <option key={m}>{m}</option>)}
                       </select>
-                      <button className="btn-primary" onClick={() => sendMessage()} disabled={loading}>
+                      <select aria-label="Knowledge mode" value={knowledgeMode} onChange={e => setKnowledgeMode(e.target.value)}>
+                        <option value="pdf_general">Documents + general AI</option>
+                        <option value="pdf_only">Documents only</option>
+                      </select>
+                      <button className="btn-primary" onClick={() => sendMessage()} disabled={loading || !input.trim()}>
                         <Send size={15} /> {loading ? 'Thinking...' : 'Send'}
                       </button>
                     </div>
+                    {externalConsent}
                   </div>
                 </div>
               </div>
@@ -699,7 +800,7 @@ function App() {
           <div className="workspace-body">
             <div className="container">
               <div className="btn-row" style={{ marginBottom: '16px' }}>
-                <select value={studyMode} onChange={(e) => setStudyMode(e.target.value)}>
+                <select aria-label="Learning activity" value={studyMode} onChange={(e) => {setStudyMode(e.target.value); setStudyResult(null); setEvaluation(null);}}>
                   <option value="Quiz">Quiz (MCQ)</option>
                   <option value="Summary">Summary</option>
                   <option value="Topics">Topics</option>
@@ -710,8 +811,11 @@ function App() {
                   <option value="Formulas">Formulas</option>
                   <option value="ImportantQuestions">Important Questions</option>
                   <option value="RevisionPlan">Revision Plan</option>
+                  <option value="Evaluate">Evaluate my answer</option>
                 </select>
-                <button className="btn-primary" onClick={runStudyTool} disabled={loading}>
+                {studyMode === 'Quiz' && <label>Questions <select value={quizCount} onChange={e => setQuizCount(e.target.value)}><option>5</option><option>10</option><option>15</option><option>20</option></select></label>}
+                {studyMode === 'Summary' && <select aria-label="Summary length" value={summaryLength} onChange={e=>setSummaryLength(e.target.value)}><option value="short">Short</option><option value="medium">Medium</option><option value="long">Long</option></select>}
+                <button className="btn-primary" onClick={runStudyTool} disabled={loading || !studyDocs.length || (studyMode === 'Evaluate' && (!evaluationQuestion.trim() || !evaluationAnswer.trim()))}>
                   <Brain size={16} /> {loading ? 'Generating...' : 'Generate'}
                 </button>
               </div>
@@ -732,18 +836,31 @@ function App() {
                 ))}
               </div>
 
+              {externalConsent}
+              <div className="progress-card">
+                <div><b>Learning activity</b><small>{progress.length ? progress.length + ' completed quizzes · ' + Math.round(100*progress.reduce((a,p)=>a+p.correct,0)/Math.max(1,progress.reduce((a,p)=>a+p.total,0))) + '% correct overall' : 'No recorded quiz results yet.'}</small></div>
+                <label className="ai-consent"><input type="checkbox" checked={trackProgress} onChange={e => {setTrackProgress(e.target.checked); if (!e.target.checked) setProgress([]);}}/>Save quiz counts locally</label>
+                <button className="btn-secondary" disabled={!progress.length} onClick={()=>setProgress([])}>Clear activity</button>
+              </div>
+              {studyMode === 'Evaluate' && <div className="card eval-card">
+                <label>Question<textarea value={evaluationQuestion} maxLength={2000} onChange={e=>setEvaluationQuestion(e.target.value)} placeholder="What question are you answering?"/></label>
+                <label>Your answer<textarea rows={6} value={evaluationAnswer} maxLength={8000} onChange={e=>setEvaluationAnswer(e.target.value)} placeholder="Write your own explanation…"/></label>
+                {evaluation && <><h3>{evaluation.assessment_type === 'ungraded' ? 'Not graded' : evaluation.score+'% — '+(evaluation.assessment_type === 'ai_feedback' ? 'AI feedback' : 'Term overlap')}</h3>
+                  <p>{evaluation.feedback}</p><p>Matched: {(evaluation.matched_concepts || []).join(', ') || 'None'}</p>
+                  <p>Review: {(evaluation.missing_concepts || []).join(', ') || 'No missing terms identified'}</p>{sourceList(evaluation.sources)}</>}
+              </div>}
+              {studyResult && <p className="tool-notice" role="status">{studyResult.coverage_notice}{Array.isArray(studyResult.result) && !studyResult.result.length ? ' No suitable items extracted.' : ''}</p>}
               {studyResult && studyResult.mode === 'Flashcards' && (
                 <div className="grid-cards">
                   {(studyResult.result || []).map((c, i) => (
-                    <div
-                      key={i}
-                      className="flashcard"
-                      onClick={() => setFlippedCards({ ...flippedCards, [i]: !flippedCards[i] })}
-                    >
+                    <div key={i} className="flashcard">
+                      <button className="flashcard-toggle" onClick={() => setFlippedCards({ ...flippedCards, [i]: !flippedCards[i] })}>
                       <small style={{ color: 'var(--accent)', marginBottom: '6px' }}>
                         {flippedCards[i] ? 'Answer (click to flip)' : 'Question (click to flip)'}
                       </small>
-                      <div>{flippedCards[i] ? c.back : c.front}</div>
+                      <div>{flippedCards[i] ? c.back : c.front}</div></button>
+                      {flippedCards[i] && <div className="btn-row"><button className="btn-secondary" onClick={()=>{setReviews(v=>({...v,[i]:Date.now()+60_000}));setFlippedCards(v=>({...v,[i]:false}));}}>Again · 1 min</button><button className="btn-secondary" onClick={()=>{setReviews(v=>({...v,[i]:Date.now()+10*60_000}));setFlippedCards(v=>({...v,[i]:false}));}}>Got it · 10 min</button></div>}
+                      {reviews[i] && <small>{reviews[i] <= Date.now() ? 'Due for review' : 'Review in '+Math.ceil((reviews[i]-Date.now())/1000)+' sec'}</small>}
                     </div>
                   ))}
                 </div>
@@ -753,7 +870,7 @@ function App() {
                 <div>
                   {(studyResult.result || []).map((q, i) => (
                     <div className="card" key={i} style={{ marginBottom: '12px' }}>
-                      <b>Q{i + 1}. {q.question}</b>
+                      <b>Q{i + 1}. {q.question}</b> {q.difficulty && <small className="chip">{q.difficulty}</small>}
                       <div className="btn-row" style={{ marginTop: '10px' }}>
                         {(q.options || []).map((opt) => (
                           <button
@@ -772,18 +889,23 @@ function App() {
                       {quizSubmitted && <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginTop: '8px' }}>{q.explanation}</p>}
                     </div>
                   ))}
-                  <button className="btn-primary" onClick={() => setQuizSubmitted(true)}>Submit Quiz</button>
+                  {quizSubmitted ? <div className="result-score" role="status"><b>{quizCorrect}/{quizTotal} correct</b><span>{quizTotal ? Math.round(100*quizCorrect/quizTotal) : 0}%</span></div> : <button className="btn-primary" disabled={!quizTotal || Object.keys(quizAnswers).length !== quizTotal} onClick={submitQuiz}>Submit Quiz</button>}
                 </div>
               )}
 
               {studyResult && studyResult.mode === 'Summary' && (
                 <div className="card">
                   <h3>Summary</h3>
-                  <p style={{ lineHeight: 1.6 }}>{studyResult.result?.summary}</p>
+                  <p style={{ lineHeight: 1.6 }}>{studyResult.result?.summary}</p><ul>{(studyResult.result?.key_points || []).map((p,i)=><li key={i}>{p}</li>)}</ul>
                 </div>
               )}
 
-              {studyResult && !['Flashcards', 'Quiz', 'Summary'].includes(studyResult.mode) && Array.isArray(studyResult.result) && (
+              {studyResult && ['TrueFalse','FillBlanks'].includes(studyResult.mode) && <div className="grid-cards">
+                {studyResult.result.map((q,i)=><div className="card" key={i}><b>{q.statement || q.question}</b>
+                  {studyResult.mode === 'TrueFalse' ? <div className="btn-row">{['True','False'].map(opt=><button key={opt} className="btn-secondary" onClick={()=>setQuizAnswers(v=>({...v,[i]:opt}))}>{opt}</button>)}</div> : <input aria-label={'Answer '+(i+1)} type="text" value={quizAnswers[i] || ''} onChange={e=>setQuizAnswers(v=>({...v,[i]:e.target.value}))}/>}
+                  <details><summary>Check answer</summary><p>{quizAnswers[i] ? ((String(q.answer).toLowerCase() === quizAnswers[i].trim().toLowerCase()) ? 'Correct. ' : 'Review this answer. ') : ''}{String(q.answer)}. {q.explanation}</p></details>
+                </div>)}</div>}
+              {studyResult && !['Flashcards', 'Quiz', 'Summary','TrueFalse','FillBlanks'].includes(studyResult.mode) && Array.isArray(studyResult.result) && (
                 <div className="grid-cards">
                   {studyResult.result.map((item, i) => (
                     <div className="card" key={i}>
@@ -801,6 +923,7 @@ function App() {
                   ))}
                 </div>
               )}
+              {studyResult && sourceList(studyResult.sources)}
             </div>
           </div>
         )}
@@ -809,7 +932,7 @@ function App() {
         {page === 'notes' && (
           <div className="workspace-body">
             <div className="container">
-              <h3>Smart Study Notes (Auto-saved)</h3>
+              <h3>Smart Study Notes (saved in this browser)</h3><p className="tool-notice">Notes are not synced with guest storage. <button className="inline-action" onClick={()=>setNotes('')}>Clear notes</button></p>
               <textarea
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}

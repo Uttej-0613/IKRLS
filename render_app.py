@@ -6,14 +6,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import hmac
 import secrets
 import tempfile
 import time
 from collections import deque
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie, CookieError
 from pathlib import Path
+from tempfile import SpooledTemporaryFile
 
 from starlette.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
@@ -22,10 +25,10 @@ from core.engine import IKRLSApp
 
 COOKIE = "__Host-ikrls_guest"
 IDLE_SECONDS = 30 * 60
-MAX_SESSIONS = 16
-MAX_INFLIGHT = 8
-MAX_PER_SESSION_INFLIGHT = 3
-REQUESTS_PER_MINUTE = 90
+MAX_SESSIONS = int(os.getenv('IKRLS_MAX_GUEST_SESSIONS', '32'))
+MAX_INFLIGHT = int(os.getenv('IKRLS_MAX_INFLIGHT', '24'))
+MAX_PER_SESSION_INFLIGHT = int(os.getenv('IKRLS_MAX_PER_SESSION_INFLIGHT', '12'))
+REQUESTS_PER_MINUTE = int(os.getenv('IKRLS_WRITES_PER_MINUTE', '90'))
 SECRET = secrets.token_bytes(32)
 ROOT = tempfile.TemporaryDirectory(prefix="ikrls-guests-")
 
@@ -37,6 +40,7 @@ class Guest:
     engine: IKRLSApp | None = None
     active: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    init_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     requests: deque = field(default_factory=deque)
 
 
@@ -84,38 +88,81 @@ async def sweeper():
         prune()
 
 
-async def error(scope, receive, send, status, detail):
+async def error(scope, receive, send, status, detail, retry_after=None):
+    headers = {"Cache-Control": "no-store"}
+    if retry_after is not None:
+        headers["Retry-After"] = str(retry_after)
     await JSONResponse({"detail": detail}, status_code=status,
-                       headers={"Cache-Control": "no-store"})(scope, receive, send)
+                       headers=headers)(scope, receive, send)
 
 
 class BodyTooLarge(Exception):
     pass
 
 
-async def bounded_body(receive, limit):
-    parts = []
+async def bounded_body(receive, limit, idle_timeout):
+    """Spool bounded request bodies to disk instead of retaining each chunk in RAM.
+
+    Read timeout is an *idle* timeout per chunk, not a fixed 20-second total
+    upload deadline. FastAPI receives the original request body in chunks.
+    """
+    spool = SpooledTemporaryFile(max_size=1024 * 1024, mode="w+b")
     size = 0
-    while True:
-        msg = await receive()
-        if msg["type"] == "http.disconnect":
-            return None
-        body = msg.get("body", b"")
-        size += len(body)
-        if size > limit:
-            raise BodyTooLarge()
-        parts.append(msg)
-        if not msg.get("more_body", False):
-            break
-    iterator = iter(parts)
+    try:
+        while True:
+            msg = await asyncio.wait_for(receive(), timeout=idle_timeout)
+            if msg["type"] == "http.disconnect":
+                spool.close()
+                return None, None
+            if msg["type"] != "http.request":
+                continue
+            body = msg.get("body", b"")
+            size += len(body)
+            if size > limit:
+                raise BodyTooLarge()
+            if body:
+                await run_in_threadpool(spool.write, body)
+            if not msg.get("more_body", False):
+                break
+        await run_in_threadpool(spool.seek, 0)
+    except BaseException:
+        spool.close()
+        raise
+
+    exhausted = False
 
     async def replay():
-        try:
-            return next(iterator)
-        except StopIteration:
+        nonlocal exhausted
+        if exhausted:
             return await receive()
+        chunk = await run_in_threadpool(spool.read, 64 * 1024)
+        if not chunk:
+            exhausted = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.request", "body": chunk, "more_body": True}
 
-    return replay
+    return replay, spool
+
+
+def request_body_limit(path):
+    if path != "/api/upload":
+        return 16 * 1024
+    # Per-file cap and per-batch cap must agree with backend.api. The extra
+    # 2 MiB covers multipart boundaries; operators may override the total.
+    file_mb = max(1, int(os.getenv("IKRLS_GUEST_MAX_FILE_MB", "5")))
+    batch = max(1, int(os.getenv("IKRLS_GUEST_MAX_UPLOAD_BATCH", "5")))
+    default_mb = file_mb * batch + 2
+    total_mb = max(1, int(os.getenv("IKRLS_GUEST_MAX_REQUEST_MB", str(default_mb))))
+    return min(total_mb, 256) * 1024 * 1024
+
+
+def is_expensive(path, method):
+    if method not in ("POST", "PUT", "PATCH"):
+        return False
+    return (path in {"/api/upload", "/api/answer", "/api/reindex",
+                     "/api/search", "/api/learning", "/api/evaluate"}
+            or (path.startswith("/api/conversations/") and
+                (path.endswith("/messages") or path.endswith("/regenerate"))))
 
 
 async def app(scope, receive, send):
@@ -183,44 +230,71 @@ async def app(scope, receive, send):
     key = cookie.split(".")[0]
     guest = guests.get(key)
     if inflight >= MAX_INFLIGHT:
-        return await error(scope, receive, wrapped_send, 503, "IKRLS is busy. Please retry soon.")
+        return await error(scope, receive, wrapped_send, 503,
+                           "IKRLS is handling concurrent requests. Retry soon.", retry_after=2)
     if guest is None:
         if len(guests) >= MAX_SESSIONS:
-            return await error(scope, receive, wrapped_send, 503, "All guest workspaces are busy. Please try again later.")
+            return await error(scope, receive, wrapped_send, 503,
+                               "All guest workspaces are busy. Retry later.", retry_after=15)
         guest = Guest(Path(ROOT.name) / (key + ".db"), time.monotonic())
         guests[key] = guest
-    now = time.monotonic()
-    while guest.requests and guest.requests[0] <= now - 60:
-        guest.requests.popleft()
-    if len(guest.requests) >= REQUESTS_PER_MINUTE or guest.active >= MAX_PER_SESSION_INFLIGHT:
-        return await error(scope, receive, wrapped_send, 429, "Too many requests. Please wait briefly.")
+    if guest.active >= MAX_PER_SESSION_INFLIGHT:
+        return await error(scope, receive, wrapped_send, 503,
+                           "This workspace has too many concurrent requests.", retry_after=2)
 
-    guest.requests.append(now)
+    # Reading capabilities, documents or conversations must not consume the
+    # write budget or compete with OCR/LLM workers. Previously, the 3-request
+    # concurrency guard returned 429 even for initial React API requests.
+    is_write = method not in ("GET", "HEAD", "OPTIONS")
+    if is_write:
+        now = time.monotonic()
+        while guest.requests and guest.requests[0] <= now - 60:
+            guest.requests.popleft()
+        if len(guest.requests) >= REQUESTS_PER_MINUTE:
+            retry = max(1, int(61 - (now - guest.requests[0])))
+            return await error(scope, receive, wrapped_send, 429,
+                               "IKRLS workspace write rate limit reached.", retry_after=retry)
+        guest.requests.append(now)
+
     guest.active += 1
     inflight += 1
     try:
-        async with guest.lock, workers:
-            # Bound request bodies, including chunked requests before FastAPI
-            # can spool multipart data. Allow two 5 MB files plus framing.
-            limit = 11 * 1024 * 1024 if path == "/api/upload" else 16 * 1024
+        async with AsyncExitStack() as stack:
+            # Only expensive work uses scarce CPU/LLM worker slots.
+            if is_expensive(path, method):
+                await stack.enter_async_context(workers)
+            # Protect document mutations; lightweight conversation and
+            # capability endpoints must be able to run during ingestion.
+            if path in {"/api/upload", "/api/reindex", "/api/documents"} and method != "GET":
+                await stack.enter_async_context(guest.lock)
+            limit = request_body_limit(path)
             try:
                 length = int(headers.get(b"content-length", b"0"))
                 if length < 0 or length > limit:
                     raise BodyTooLarge()
-                replay = await asyncio.wait_for(bounded_body(receive, limit), timeout=20)
+                idle_timeout = max(10, int(os.getenv("IKRLS_UPLOAD_IDLE_TIMEOUT_SEC", "60")))
+                replay, spool = await bounded_body(receive, limit, idle_timeout)
             except (BodyTooLarge, ValueError):
-                return await error(scope, receive, wrapped_send, 413, "Request exceeds guest size limit.")
+                return await error(scope, receive, wrapped_send, 413,
+                                   "Request exceeds configured guest upload size.")
             except asyncio.TimeoutError:
-                return await error(scope, receive, wrapped_send, 408, "Request upload timed out.")
+                return await error(scope, receive, wrapped_send, 408,
+                                   "Upload stalled; retry with a stable connection.")
             if replay is None:
                 return
-            if guest.engine is None:
-                guest.engine = await run_in_threadpool(lambda: IKRLSApp(db_path=guest.path, public_limits=True))
-            token = request_engine.set(guest.engine)
             try:
-                await inner(scope, replay, wrapped_send)
+                if guest.engine is None:
+                    async with guest.init_lock:
+                        if guest.engine is None:
+                            guest.engine = await run_in_threadpool(
+                                lambda: IKRLSApp(db_path=guest.path, public_limits=True))
+                token = request_engine.set(guest.engine)
+                try:
+                    await inner(scope, replay, wrapped_send)
+                finally:
+                    request_engine.reset(token)
             finally:
-                request_engine.reset(token)
+                await run_in_threadpool(spool.close)
     finally:
         guest.last_seen = time.monotonic()
         guest.active -= 1

@@ -271,11 +271,7 @@ function App() {
     const files = [...(e.dataTransfer?.files || e.target?.files || [])];
     if (e.target?.type === 'file') e.target.value = '';
     if (!files.length || loading) return;
-    if (guestMode && (files.length > 3 || files.some(f => f.size > 5 * 1024 * 1024)
-        || files.reduce((total,f) => total + f.size, 0) > 10 * 1024 * 1024)) {
-      setError('Guest upload limit: 3 files, 5 MB each, 10 MB total.');
-      return;
-    }
+    // Server-side upload validation uses configured resource limits.
     setUploading(true); setLoading(true); setNotice(''); setError('');
     try {
       const fd = new FormData();

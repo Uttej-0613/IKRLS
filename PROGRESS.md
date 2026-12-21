@@ -56,3 +56,12 @@
 - Durable background upload/OCR job queue & resumable uploads for very large documents.
 - Multi-user authentication & persistent cloud storage.
 - Live end-to-end verification with `CN UNIT-I Notes_2141.pdf` and `IKRLS_ENABLE_REMOTE_EMBEDDINGS=1`.
+
+
+## Emergency Production Hotfix — 2026-12-21
+- Verified that Render served commit e58b9ee but returned HTTP 429 for GET /api/capabilities and POST /api/conversations.
+- Root cause: render_app.py counted every GET against the write rate limit; all API endpoints used the same two-worker semaphore and per-guest lock; three concurrent initial requests hit the 429 guard.
+- Updated middleware: GET requests no longer consume the write rate counter; basic routes bypass the OCR/AI worker gate; upload/document mutation uses a narrow per-guest lock; concurrent session capacity is configurable and exceeded capacity returns 503 plus Retry-After.
+- Removed hardcoded 11 MiB multipart body cap and 20-second full-upload deadline. Configured body budget now accounts for guest file size, batch size and multipart framing. Request bodies spool to disk after 1 MiB. Timeout is per idle receive chunk.
+- Removed frontend's obsolete 3-file/5-MiB/10-MiB client-side block. Backend remains the authority for configured safety limits.
+- Remaining: full durable async upload queue, true streaming ingestion, load testing, and live handwritten-PDF/Gemini validation. Free-tier resource ceilings still apply.

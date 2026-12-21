@@ -1,0 +1,58 @@
+# IKRLS 4.0 — Phase 1/3 Progress Checkpoint
+
+## Completed Tasks
+- **Task 1 — Complete Document-Processing Engine** (`core/ocr.py`, `core/extractors.py`, `core/storage.py`, `core/text_tools.py`, `core/engine.py`)
+- **Task 2 — Complete AI Intelligence & RAG Engine** (`core/retriever.py`, `core/tutor.py`, `core/study_ai.py`, `backend/api.py`, minimal `frontend/src/main.jsx` wiring)
+
+## Root Causes Identified
+1. Hard OCR caps (`ocr_count >= 4` in public mode, `12` local) and tight deadlines (30s/90s, max 6s/page) blocked 33-page handwritten PDFs like `CN UNIT-I Notes_2141.pdf`.
+2. `core/extractors.py` rejected >50-page PDFs in guest mode, accepted any 1-char/CID-garbled native text layer without quality checks, and raised a fatal error when zero pages succeeded instead of supporting partial indexing.
+3. `core/ocr.py` relied solely on Tesseract with `MedianFilter(size=3)` (destructive to thin handwritten strokes) and piped the full PDF over stdin to `pdftoppm` on every page.
+4. No Gemini multimodal extraction fallback existed for handwritten notes, diagrams, and tables.
+5. `core/tutor.py` forced a strict JSON citation schema even for general questions with no documents attached, discarded entire responses on minor quote whitespace drift, and lacked classified provider errors / retry-backoff.
+6. `core/retriever.py` lacked remote semantic embeddings, SQLite embedding caching, Reciprocal Rank Fusion (RRF), and heading-aware metadata reranking.
+
+## Architecture & Changes
+- **Layered PDF & Document Extraction**: validation & magic-byte check → format detection → native extraction → `assess_text_quality()` (detects empty, ultra-short, CID-encoded, replacement-char text layers) → per-workspace SQLite `extraction_cache` → opt-in Gemini multimodal batching (native `generateContent` PDF or image batches) → local Tesseract OCR fallback with handwriting-safe preprocessing (no MedianFilter, gentle upscale, PSM 6) → partial indexing (`status="partial"`, `failed_pages`).
+- **Expanded Formats**: PDF, DOCX, DOC, PPTX, PPT, XLSX, XLS, CSV, TSV, TXT, MD (heading-aware), HTML, HTM, JSON, XML (XXE entity guard), YAML, YML, RTF, ODT, ODS, ODP, EPUB, PNG, JPG, JPEG, WEBP, TIFF, BMP, and common source-code files.
+- **Security**: Magic-byte validation, archive zip-bomb/encryption/path-traversal checks, XML entity rejection, strict workspace isolation for DB/extraction_cache/embedding_cache/consent, secret-safe `provider_status()`.
+- **Gemini Model Verification**: Confirmed via official Google AI Studio docs that `gemini-3.5-flash-lite` is current and valid (replacement for deprecated `gemini-2.5-flash` as of Dec 1, 2026) and `gemini-embedding-001` is the GA free-tier text embedding model.
+- **RAG Engine**: BM25 + Word TF-IDF (1–2 n-gram) + Char TF-IDF (3–5 n-gram) + opt-in real semantic embeddings (`gemini-embedding-001` via `batchEmbedContents` or local `SentenceTransformer`) cached in SQLite `embedding_cache` → Reciprocal Rank Fusion (RRF) → lightweight heading/coverage/confidence reranking.
+- **AI Tutor**: Genuine Markdown general AI chat (`answer_type="general_ai"`) when no documents are attached; grounded RAG tutor with whitespace-normalized quote repair and per-claim drop (no forged IDs/quotes); token-budget-aware history selection; `ProviderError` classification with exponential backoff & `Retry-After`; SSE streaming helper `stream_model_messages()`.
+- **Minimal Frontend Wiring**: Persistent workspace consent via `GET/POST /api/settings/consent` restored from `/api/capabilities`; upload passes `?allow_external_ai=` and reports partial indexing status and failed-page counts.
+
+## Environment Variables (Configurable Safeguards)
+- Existing: `IKRLS_LLM_API_KEY`, `IKRLS_LLM_BASE_URL`, `IKRLS_LLM_MODEL`
+- Optional new:
+  - `IKRLS_ENABLE_REMOTE_EMBEDDINGS` (`0` default; set `1` to enable `gemini-embedding-001` semantic vectors)
+  - `IKRLS_EMBEDDING_MODEL` (default `gemini-embedding-001`)
+  - `IKRLS_EMBEDDING_MODEL_PATH` (optional local CPU SentenceTransformer path)
+  - `IKRLS_AI_REQUESTS_PER_HOUR` (default `120`), `IKRLS_LLM_TIMEOUT_SEC` (default `35`)
+  - `IKRLS_MAX_FILE_MB` (`50`), `IKRLS_GUEST_MAX_FILE_MB` (`5`), `IKRLS_GUEST_MAX_DOCS` (`5`)
+  - `IKRLS_MAX_PDF_PAGES` (`500`), `IKRLS_GUEST_MAX_PDF_PAGES` (`150`)
+  - `IKRLS_MAX_OCR_PAGES` (`100`), `IKRLS_GUEST_MAX_OCR_PAGES` (`40`)
+  - `IKRLS_OCR_DEADLINE_SEC` (`180`), `IKRLS_GUEST_OCR_DEADLINE_SEC` (`90`), `IKRLS_OCR_PAGE_TIMEOUT_SEC` (`15`)
+  - `IKRLS_MULTIMODAL_BATCH_SIZE` (`5` local / `4` guest)
+
+## Dependencies Added
+- **None** (zero new pip or npm dependencies; reuses `pypdf`, `pillow`, `scikit-learn`, `numpy`, `python-docx`, `python-pptx`, `openpyxl`, and Python stdlib `urllib`).
+
+## Test Results & Benchmark
+- `python3 -m unittest tests/test_guest_sessions.py tests/test_tutor.py tests/test_phase4.py -v`: **26 ran, OK** (1 skipped: `tesseract` / `pdftoppm` not installed in devbox VM).
+- `PYTHONPATH=. python3 tests/test_phase1.py`: **ALL PASSED**.
+- `PYTHONPATH=. python3 tests/test_e2e.py`: **ALL PASSED**.
+- Frontend build (`npm run build`): **built cleanly in 871ms**.
+- Retrieval benchmark (`evaluation/run.py`, 15 cases, lexical mode without live Gemini key):
+  - Baseline (`HEAD`): `precision@3 = 0.900`, `recall@3 = 0.933`, `full_evidence_coverage = 14/15`, `mean_query_ms = 2.321 ms`, `fit_ms = 8.843 ms`.
+  - Improved: `precision@3 = 0.900`, `recall@3 = 1.000`, `full_evidence_coverage = 15/15`, `mean_query_ms = 2.495 ms`, `fit_ms = 10.787 ms`.
+
+## Known Limitations / Unverified in Sandbox
+- `CN UNIT-I Notes_2141.pdf` was not present in the workspace or VM; tested with representative 3-page handwritten fixture (mocked Gemini multimodal) and 55-page native PDF fixture.
+- Live Gemini API credentials (`IKRLS_LLM_API_KEY`) are not present in this sandbox; live generation/multimodal/embedding calls remain to be verified against the Render environment or with a local key.
+- `tesseract` / `pdftoppm` are not installed in this devbox VM (`test_scanned_pdf_ocr_with_page` skipped here); both are installed in `Dockerfile` and `packages.txt` for Render.
+
+## Remaining Work for Phase 2
+- Full ChatGPT-style UI/UX redesign, compact composer, streaming SSE chat UI.
+- Durable background upload/OCR job queue & resumable uploads for very large documents.
+- Multi-user authentication & persistent cloud storage.
+- Live end-to-end verification with `CN UNIT-I Notes_2141.pdf` and `IKRLS_ENABLE_REMOTE_EMBEDDINGS=1`.

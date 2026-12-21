@@ -59,11 +59,12 @@ class TutorTests(unittest.TestCase):
             self.assertEqual(ans["sources"][0]["citation_id"],"S1")
             self.assertEqual(ans["sources"][0]["source"],"bio.txt")
     def test_outside_knowledge_label_and_empty_scope(self):
-        with patch.object(tutor,"provider_available",return_value=True), patch.object(tutor,"request_model",return_value=json.dumps({"grounded":[],"general":"An illustrative general explanation.","uncertainty":""})) as transport:
+        with patch.object(tutor,"provider_available",return_value=True), patch.object(tutor,"request_model_messages",return_value="## Quantum Chromodynamics\nAn illustrative general explanation.") as transport:
             ans=self.engine.answer("Quantum chromodynamics",sources=[],knowledge_mode="pdf_general",allow_external_ai=True)
-            self.assertIn("General AI knowledge",ans["answer"])
+            self.assertEqual(ans["answer_type"],"general_ai")
+            self.assertIn("illustrative general explanation",ans["answer"])
             self.assertEqual(ans["sources"],[])
-            self.assertEqual(transport.call_args.args[1]["evidence"],[])
+            transport.assert_called_once()
     def test_missing_and_forged_citations_rejected(self):
         for response in [model_response("S999"),model_response(quote="A fabricated supporting quotation."),"{not json}"]:
             with patch.object(tutor,"provider_available",return_value=True),patch.object(tutor,"request_model",return_value=response):

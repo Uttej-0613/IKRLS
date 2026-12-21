@@ -65,3 +65,5 @@
 - Removed hardcoded 11 MiB multipart body cap and 20-second full-upload deadline. Configured body budget now accounts for guest file size, batch size and multipart framing. Request bodies spool to disk after 1 MiB. Timeout is per idle receive chunk.
 - Removed frontend's obsolete 3-file/5-MiB/10-MiB client-side block. Backend remains the authority for configured safety limits.
 - Remaining: full durable async upload queue, true streaming ingestion, load testing, and live handwritten-PDF/Gemini validation. Free-tier resource ceilings still apply.
+
+- Added targeted middleware regression tests (`tests/test_render_hotfix.py`) for read/write rate separation, upload body sizing, worker classification and spool replay. These are committed but were not executed in the current connector environment; production deploy and functional verification remain required.

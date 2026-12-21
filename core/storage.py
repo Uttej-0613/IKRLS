@@ -57,16 +57,129 @@ class Storage:
             )
             # Safe migrations for existing DBs
             doc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
-            if "doc_id" not in doc_cols:
-                conn.execute("ALTER TABLE documents ADD COLUMN doc_id TEXT NOT NULL DEFAULT ''")
+            doc_migrations = [
+                ("doc_id", "TEXT NOT NULL DEFAULT ''"),
+                ("content_hash", "TEXT NOT NULL DEFAULT ''"),
+                ("status", "TEXT NOT NULL DEFAULT 'ok'"),
+                ("indexed_pages", "INTEGER NOT NULL DEFAULT 0"),
+                ("failed_pages", "TEXT NOT NULL DEFAULT '[]'"),
+                ("warnings", "TEXT NOT NULL DEFAULT '[]'"),
+                ("extraction_method", "TEXT NOT NULL DEFAULT 'native'"),
+            ]
+            for col, ddl in doc_migrations:
+                if col not in doc_cols:
+                    conn.execute(f"ALTER TABLE documents ADD COLUMN {col} {ddl}")
+
             chunk_cols = {r["name"] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
-            if "section" not in chunk_cols:
-                conn.execute("ALTER TABLE chunks ADD COLUMN section TEXT NOT NULL DEFAULT 'Document'")
-            if "content_type" not in chunk_cols:
-                conn.execute("ALTER TABLE chunks ADD COLUMN content_type TEXT NOT NULL DEFAULT 'text'")
+            chunk_migrations = [
+                ("section", "TEXT NOT NULL DEFAULT 'Document'"),
+                ("content_type", "TEXT NOT NULL DEFAULT 'text'"),
+                ("heading", "TEXT NOT NULL DEFAULT ''"),
+                ("extraction_method", "TEXT NOT NULL DEFAULT 'native'"),
+                ("confidence", "REAL NOT NULL DEFAULT 100.0"),
+            ]
+            for col, ddl in chunk_migrations:
+                if col not in chunk_cols:
+                    conn.execute(f"ALTER TABLE chunks ADD COLUMN {col} {ddl}")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS extraction_cache (
+                    content_hash TEXT NOT NULL,
+                    page INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    PRIMARY KEY (content_hash, page)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS embedding_cache (
+                    text_hash TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    vector BLOB NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    PRIMARY KEY (text_hash, model)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS workspace_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                )
+                """
+            )
 
             conn.execute("CREATE INDEX IF NOT EXISTS ix_chunks_source ON chunks(source)")
             conn.execute("CREATE INDEX IF NOT EXISTS ix_documents_doc_id ON documents(doc_id)")
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM workspace_settings WHERE key = ?", (key,)).fetchone()
+            return row["value"] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO workspace_settings (key, value, updated_at) VALUES (?, ?, datetime('now')) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+                (key, value),
+            )
+
+    def get_cached_page(self, content_hash: str, page: int) -> Dict[str, Any] | None:
+        import json
+        if not content_hash:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload FROM extraction_cache WHERE content_hash = ? AND page = ?",
+                (content_hash, page),
+            ).fetchone()
+            if not row:
+                return None
+            try:
+                return json.loads(row["payload"])
+            except Exception:
+                return None
+
+    def set_cached_page(self, content_hash: str, page: int, segment: Dict[str, Any]) -> None:
+        import json
+        if not content_hash:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO extraction_cache (content_hash, page, payload) VALUES (?, ?, ?)",
+                (content_hash, page, json.dumps(segment, ensure_ascii=False)),
+            )
+
+    def get_cached_embeddings(self, text_hashes: List[str], model: str) -> Dict[str, bytes]:
+        if not text_hashes or not model:
+            return {}
+        out: Dict[str, bytes] = {}
+        with self._connect() as conn:
+            for start in range(0, len(text_hashes), 200):
+                batch = text_hashes[start:start + 200]
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT text_hash, vector FROM embedding_cache WHERE model = ? AND text_hash IN ({placeholders})",
+                    [model, *batch],
+                ).fetchall()
+                for r in rows:
+                    out[r["text_hash"]] = bytes(r["vector"])
+        return out
+
+    def set_cached_embeddings(self, entries: List[tuple[str, str, bytes]]) -> None:
+        if not entries:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO embedding_cache (text_hash, model, vector) VALUES (?, ?, ?)",
+                entries,
+            )
 
     def has_doc_id(self, doc_id: str) -> str | None:
         if not doc_id:
@@ -84,20 +197,39 @@ class Storage:
         size_bytes: int,
         text: str,
         chunks: List[Dict[str, Any]],
+        *,
+        content_hash: str = "",
+        status: str = "ok",
+        indexed_pages: int | None = None,
+        failed_pages: List[Dict[str, Any]] | None = None,
+        warnings: List[str] | None = None,
+        extraction_method: str = "native",
     ) -> None:
+        import json
         word_count = len(text.split())
+        idx_pages = indexed_pages if indexed_pages is not None else pages
         with self._connect() as conn:
             conn.execute("DELETE FROM chunks WHERE source = ?", (name,))
             conn.execute("DELETE FROM documents WHERE name = ?", (name,))
             conn.execute(
                 """
-                INSERT INTO documents (name, doc_id, doc_type, pages, size_bytes, word_count, text)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO documents (
+                    name, doc_id, doc_type, pages, size_bytes, word_count, text,
+                    content_hash, status, indexed_pages, failed_pages, warnings, extraction_method
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (name, doc_id, doc_type, pages, size_bytes, word_count, text),
+                (
+                    name, doc_id, doc_type, pages, size_bytes, word_count, text,
+                    content_hash, status, idx_pages,
+                    json.dumps(failed_pages or [], ensure_ascii=False),
+                    json.dumps(warnings or [], ensure_ascii=False),
+                    extraction_method,
+                ),
             )
             conn.executemany(
-                "INSERT INTO chunks (source, chunk_id, page, section, content_type, text) VALUES (?, ?, ?, ?, ?, ?)",
+                """INSERT INTO chunks (source, chunk_id, page, section, content_type, heading, extraction_method, confidence, text)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     (
                         name,
@@ -105,6 +237,9 @@ class Storage:
                         c.get("page", 1),
                         c.get("section", "Document"),
                         c.get("content_type", "text"),
+                        c.get("heading", c.get("section", "")),
+                        c.get("extraction_method", "native"),
+                        float(c.get("confidence", 100.0)),
                         c["text"],
                     )
                     for c in chunks
@@ -134,27 +269,45 @@ class Storage:
                 context_start = COALESCE((SELECT MAX(id) FROM messages WHERE conversation_id = conversations.id),0)""")
 
     def load_all_documents(self) -> Dict[str, Dict[str, Any]]:
+        import json
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT name, doc_id, doc_type, pages, size_bytes, word_count, text, created_at FROM documents ORDER BY created_at DESC"
+                """SELECT name, doc_id, doc_type, pages, size_bytes, word_count, text, created_at,
+                          content_hash, status, indexed_pages, failed_pages, warnings, extraction_method
+                   FROM documents ORDER BY created_at DESC"""
             ).fetchall()
-        return {
-            r["name"]: {
+        out = {}
+        for r in rows:
+            try:
+                failed = json.loads(r["failed_pages"] or "[]")
+            except Exception:
+                failed = []
+            try:
+                warns = json.loads(r["warnings"] or "[]")
+            except Exception:
+                warns = []
+            out[r["name"]] = {
                 "doc_id": r["doc_id"],
+                "content_hash": r["content_hash"],
                 "type": r["doc_type"],
                 "pages": r["pages"],
+                "indexed_pages": r["indexed_pages"] or r["pages"],
+                "failed_pages": failed,
+                "warnings": warns,
+                "status": r["status"] or "ok",
+                "extraction_method": r["extraction_method"] or "native",
                 "size_bytes": r["size_bytes"],
                 "words": r["word_count"],
                 "text": r["text"],
                 "created_at": r["created_at"],
             }
-            for r in rows
-        }
+        return out
 
     def load_all_chunks(self) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT source, chunk_id, page, section, content_type, text FROM chunks ORDER BY id ASC"
+                """SELECT source, chunk_id, page, section, content_type, heading, extraction_method, confidence, text
+                   FROM chunks ORDER BY id ASC"""
             ).fetchall()
         return [
             {
@@ -163,6 +316,9 @@ class Storage:
                 "page": r["page"],
                 "section": r["section"],
                 "content_type": r["content_type"],
+                "heading": r["heading"],
+                "extraction_method": r["extraction_method"],
+                "confidence": r["confidence"],
                 "text": r["text"],
             }
             for r in rows

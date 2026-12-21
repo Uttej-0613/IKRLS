@@ -1,9 +1,10 @@
 from __future__ import annotations
 import hashlib
 import io
+import os
 import zipfile
 from pathlib import Path
-from .extractors import extract_document, sanitize_filename
+from .extractors import ExtractionError, extract_document, get_extraction_limits, sanitize_filename
 from .retriever import TfidfRetriever
 from .storage import Storage
 from .text_tools import (
@@ -24,15 +25,29 @@ from .comparison import compare_texts
 from . import tutor
 
 
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        return max(minimum, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
 class IKRLSApp:
     def __init__(self, db_path=None, public_limits=False):
         self.public_limits = public_limits
         self.storage = Storage(db_path=db_path)
         self.documents = self.storage.load_all_documents()
         self.chunks = self.storage.load_all_chunks()
-        self.retriever = TfidfRetriever()
+        self.retriever = TfidfRetriever(storage=self.storage)
         if self.chunks:
             self.retriever.fit(self.chunks)
+
+    def get_consent(self) -> bool:
+        return self.storage.get_setting("allow_external_ai", "no") == "yes"
+
+    def set_consent(self, allowed: bool) -> bool:
+        self.storage.set_setting("allow_external_ai", "yes" if allowed else "no")
+        return allowed
 
     def clear(self):
         self.storage.clear_all()
@@ -55,7 +70,8 @@ class IKRLSApp:
         self.retriever.fit(self.chunks)
         return True
 
-    def ingest_files(self, files):
+    def ingest_files(self, files, allow_external_ai: bool | None = None):
+        use_ai = self.get_consent() if allow_external_ai is None else bool(allow_external_ai)
         results = []
         for file in files:
             safe_name = sanitize_filename(getattr(file, "name", "document"))
@@ -63,7 +79,8 @@ class IKRLSApp:
                 data = file.getvalue()
                 if self.public_limits:
                     self._check_public_upload(safe_name, data)
-                doc_id = hashlib.sha256(data).hexdigest()[:16]
+                content_hash = hashlib.sha256(data).hexdigest()
+                doc_id = content_hash[:16]
                 existing = self.storage.has_doc_id(doc_id)
                 if existing:
                     results.append(
@@ -77,33 +94,64 @@ class IKRLSApp:
                     continue
 
                 if safe_name in self.documents:
-                    raise ValueError("A different document already uses this filename. Rename the upload or delete the old document.")
-                info = extract_document(safe_name, data, public_limits=self.public_limits)
+                    raise ExtractionError(
+                        "A different document already uses this filename. Rename the upload or delete the old document.",
+                        error_type="duplicate_name",
+                    )
+                info = extract_document(
+                    safe_name,
+                    data,
+                    public_limits=self.public_limits,
+                    allow_external_ai=use_ai,
+                    content_hash=content_hash,
+                    cache_get=self.storage.get_cached_page,
+                    cache_set=self.storage.set_cached_page,
+                )
                 text = info["text"].strip()
                 if self.public_limits:
+                    max_doc_chars = _env_int("IKRLS_GUEST_MAX_DOC_CHARS", 400_000)
+                    max_ws_chars = _env_int("IKRLS_GUEST_MAX_WORKSPACE_CHARS", 800_000)
                     other_chars = sum(len(d["text"]) for name, d in self.documents.items() if name != safe_name)
-                    if len(text) > 200_000 or other_chars + len(text) > 400_000:
-                        raise ValueError("Guest text limit reached (200,000 characters per document; 400,000 per session).")
+                    if len(text) > max_doc_chars or other_chars + len(text) > max_ws_chars:
+                        raise ExtractionError(
+                            f"Guest text limit reached ({max_doc_chars:,} chars per document; {max_ws_chars:,} per session).",
+                            error_type="resource_limit",
+                        )
                 if not text:
-                    raise ValueError("No readable text was extracted from the file.")
+                    raise ExtractionError("No readable text was extracted from the file.", error_type="empty_output")
 
                 segments = info.get("segments") or [
-                    {"page": 1, "section": "Document", "content_type": "text", "text": text}
+                    {"page": 1, "section": "Document", "heading": "Document", "content_type": "text",
+                     "extraction_method": info.get("extraction_method", "native"), "confidence": 100.0, "text": text}
                 ]
                 raw_chunks = chunk_segments(segments)
-                if self.public_limits and len(raw_chunks) > 1800:
-                    raise ValueError("Document exceeds 1,800 searchable sections; split the file.")
+                if self.public_limits:
+                    max_chunks = _env_int("IKRLS_GUEST_MAX_CHUNKS", 3000)
+                    if len(raw_chunks) > max_chunks:
+                        raise ExtractionError(
+                            f"Document exceeds {max_chunks:,} searchable sections; split the file.",
+                            error_type="resource_limit",
+                        )
                 doc_chunks = [
                     {
                         "source": safe_name,
                         "chunk_id": idx,
                         "page": ch["page"],
                         "section": ch["section"],
+                        "heading": ch.get("heading", ch["section"]),
                         "content_type": ch["content_type"],
+                        "extraction_method": ch.get("extraction_method", "native"),
+                        "confidence": float(ch.get("confidence", 100.0)),
                         "text": ch["text"],
                     }
                     for idx, ch in enumerate(raw_chunks, 1)
                 ]
+
+                doc_status = info.get("status", "ok")
+                indexed_pages = info.get("indexed_pages", info.get("pages", 1))
+                failed_pages = info.get("failed_pages", [])
+                warnings = info.get("warnings", [])
+                extraction_method = info.get("extraction_method", "native")
 
                 self.storage.save_document(
                     name=safe_name,
@@ -113,6 +161,12 @@ class IKRLSApp:
                     size_bytes=len(data),
                     text=text,
                     chunks=doc_chunks,
+                    content_hash=content_hash,
+                    status=doc_status,
+                    indexed_pages=indexed_pages,
+                    failed_pages=failed_pages,
+                    warnings=warnings,
+                    extraction_method=extraction_method,
                 )
 
                 self.documents = self.storage.load_all_documents()
@@ -123,35 +177,50 @@ class IKRLSApp:
                         "doc_id": doc_id,
                         "chunks": len(doc_chunks),
                         "pages": info.get("pages", 1),
+                        "indexed_pages": indexed_pages,
+                        "failed_pages": failed_pages,
+                        "extraction_method": extraction_method,
                         "type": info.get("type", "unknown"),
-                        "status": "ok",
-                        "warnings": info.get("warnings", []),
+                        "status": doc_status,
+                        "warnings": warnings,
                     }
                 )
+            except ExtractionError as exc:
+                results.append({
+                    "name": safe_name,
+                    "status": "error",
+                    "error": str(exc),
+                    "error_type": exc.error_type,
+                    "retryable": exc.retryable,
+                    "failed_pages": exc.failed_pages,
+                })
             except ValueError as exc:
-                results.append({"name": safe_name, "status": "error", "error": str(exc)})
+                results.append({"name": safe_name, "status": "error", "error": str(exc), "error_type": "validation_error", "retryable": False})
             except Exception:
-                results.append({"name": safe_name, "status": "error", "error": "Could not safely process this document."})
+                results.append({"name": safe_name, "status": "error", "error": "Could not safely process this document.", "error_type": "internal_error", "retryable": True})
         self.retriever.fit(self.chunks)
         return results
 
     def _check_public_upload(self, name, data):
-        if len(data) > 5 * 1024 * 1024:
-            raise ValueError("Guest file limit: 5 MB.")
-        if name not in self.documents and len(self.documents) >= 5:
-            raise ValueError("Guest limit: 5 documents. Delete one before uploading another.")
+        max_mb = _env_int("IKRLS_GUEST_MAX_FILE_MB", 5)
+        max_docs = _env_int("IKRLS_GUEST_MAX_DOCS", 5)
+        limits = get_extraction_limits(public_limits=True)
+        if len(data) > max_mb * 1024 * 1024:
+            raise ExtractionError(f"Guest file limit: {max_mb} MB.", error_type="resource_limit")
+        if name not in self.documents and len(self.documents) >= max_docs:
+            raise ExtractionError(f"Guest limit: {max_docs} documents. Delete one before uploading another.", error_type="resource_limit")
         ext = Path(name).suffix.lower()
-        if ext in {".docx", ".pptx", ".xlsx", ".odt"}:
+        if ext in {".docx", ".pptx", ".xlsx", ".odt", ".ods", ".odp", ".epub"}:
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 entries = archive.infolist()
-                if (len(entries) > 500 or sum(e.file_size for e in entries) > 20 * 1024 * 1024
-                    or any(e.file_size > 10 * 1024 * 1024 or e.flag_bits & 1 for e in entries)):
-                    raise ValueError("Office archive exceeds guest safety limits.")
+                if (len(entries) > limits["max_zip_entries"] or sum(e.file_size for e in entries) > limits["max_zip_total_bytes"]
+                    or any(e.file_size > limits["max_zip_entry_bytes"] or e.flag_bits & 1 for e in entries)):
+                    raise ExtractionError("Office archive exceeds guest safety limits.", error_type="resource_limit")
         if ext == ".pdf":
             from pypdf import PdfReader
             reader = PdfReader(io.BytesIO(data))
-            if len(reader.pages) > 50:
-                raise ValueError("Guest PDF limit: 50 pages.")
+            if len(reader.pages) > limits["max_pdf_pages"]:
+                raise ExtractionError(f"Guest PDF limit: {limits['max_pdf_pages']} pages.", error_type="resource_limit")
 
     def search(self, query: str, k: int = 5, sources: list[str] | None = None):
         return self.retriever.search(query, k, sources=sources)
@@ -159,7 +228,7 @@ class IKRLSApp:
     def answer(self, question: str, k: int = 6, mode: str = "Detailed Learning", history=None,
                sources: list[str] | None = None, knowledge_mode="pdf_general", allow_external_ai=False):
         search_query = tutor.contextual_question(question, history)
-        hits = self.search(search_query, k, sources=sources)
+        hits = self.search(search_query, k, sources=sources) if (sources is None or len(sources) > 0) else []
         return tutor.answer(question, search_query, hits, mode, knowledge_mode, allow_external_ai, history)
 
     def summarize(self, text: str, length: str = "medium"):

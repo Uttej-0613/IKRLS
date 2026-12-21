@@ -37,12 +37,65 @@ def chunk_pages(pages_text: List[Tuple[int, str]], size: int = 180, overlap: int
 
 def chunk_segments(segments: List[Dict], size: int = 180, overlap: int = 35) -> List[Dict]:
     chunks: List[Dict] = []
+    seen: set[tuple] = set()
     for seg in segments:
-        for ch in chunk_text(seg["text"], size=size, overlap=overlap):
+        raw_text = seg.get("text", "")
+        if not raw_text.strip():
+            continue
+        page = seg.get("page", 1)
+        section = seg.get("section", "Document")
+        heading = seg.get("heading", section)
+        content_type = seg.get("content_type", "text")
+        extraction_method = seg.get("extraction_method", "native")
+        confidence = float(seg.get("confidence", 100.0))
+
+        # Preserve compact tables and diagram/code blocks intact when reasonably sized.
+        words = raw_text.split()
+        if content_type in {"table", "diagram", "code"} and len(words) <= size * 2:
+            pieces = [raw_text.strip()]
+        else:
+            # Prefer splitting on blank lines / paragraph boundaries first.
+            paras = [p.strip() for p in re.split(r"\n{2,}", raw_text) if p.strip()]
+            if len(paras) > 1:
+                pieces = []
+                buf: list[str] = []
+                buf_words = 0
+                for para in paras:
+                    pw = len(para.split())
+                    if pw > size:
+                        if buf:
+                            pieces.append("\n\n".join(buf))
+                            buf, buf_words = [], 0
+                        pieces.extend(chunk_text(para, size=size, overlap=overlap))
+                    elif buf_words + pw > size and buf:
+                        pieces.append("\n\n".join(buf))
+                        # carry tail paragraph lightly for continuity if small
+                        if overlap > 0 and len(buf[-1].split()) <= overlap * 2:
+                            buf = [buf[-1], para]
+                            buf_words = len(buf[0].split()) + pw
+                        else:
+                            buf = [para]
+                            buf_words = pw
+                    else:
+                        buf.append(para)
+                        buf_words += pw
+                if buf:
+                    pieces.append("\n\n".join(buf))
+            else:
+                pieces = chunk_text(raw_text, size=size, overlap=overlap)
+
+        for ch in pieces:
+            fp = (page, content_type, " ".join(ch.casefold().split()))
+            if fp in seen:
+                continue
+            seen.add(fp)
             chunks.append({
-                "page": seg.get("page", 1),
-                "section": seg.get("section", "Document"),
-                "content_type": seg.get("content_type", "text"),
+                "page": page,
+                "section": section,
+                "heading": heading,
+                "content_type": content_type,
+                "extraction_method": extraction_method,
+                "confidence": confidence,
                 "text": ch,
             })
     return chunks

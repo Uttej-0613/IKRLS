@@ -112,9 +112,21 @@ function App() {
     const id = setInterval(() => setReviewTick(x => x + 1), 1000);
     return () => clearInterval(id);
   }, [page]);
+  const toggleConsent = async (checked) => {
+    setAllowAI(checked);
+    try {
+      await api('/api/settings/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allow_external_ai: checked }),
+      });
+    } catch {
+      // Keep local toggle even if persistence call fails transiently.
+    }
+  };
   const externalConsent = <label className="ai-consent">
-    <input type="checkbox" checked={allowAI} disabled={!aiConfigured || loading} onChange={e => setAllowAI(e.target.checked)} />
-    {aiConfigured ? 'Allow AI provider to receive selected excerpts and questions' : 'AI provider not configured — evidence-only mode'}
+    <input type="checkbox" checked={allowAI} disabled={!aiConfigured || loading} onChange={e => toggleConsent(e.target.checked)} />
+    {aiConfigured ? 'Allow AI provider to receive questions, selected excerpts & scanned notes (saved for this workspace)' : 'AI provider not configured — evidence-only mode'}
   </label>;
 
 
@@ -151,7 +163,10 @@ function App() {
   useEffect(() => {
     refreshAll();
     api('/api/health').then((health) => setGuestMode(health.guest === true)).catch(() => {});
-    api('/api/capabilities').then(c => setAiConfigured(c.ai_tutor_configured === true)).catch(() => {});
+    api('/api/capabilities').then(c => {
+      setAiConfigured(c.ai_tutor_configured === true);
+      if (typeof c.external_ai_consent === 'boolean') setAllowAI(c.external_ai_consent);
+    }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -265,12 +280,18 @@ function App() {
     try {
       const fd = new FormData();
       files.forEach(f => fd.append('files', f));
-      const res = await api('/api/upload', { method: 'POST', body: fd });
+      const res = await api(`/api/upload?allow_external_ai=${allowAI ? 'true' : 'false'}`, { method: 'POST', body: fd });
       const results = res.results || [];
       const failed = results.filter(r => r.status === 'error');
-      const details = results.flatMap(r => r.status === 'duplicate' ? [r.name + ': already indexed as ' + r.duplicate_of] : (r.warnings || []));
+      const partial = results.filter(r => r.status === 'partial');
+      const indexedCount = results.filter(r => r.status === 'ok' || r.status === 'partial').length;
+      const details = results.flatMap(r => {
+        if (r.status === 'duplicate') return [r.name + ': already indexed as ' + r.duplicate_of];
+        if (r.status === 'partial') return [`${r.name}: partially indexed (${r.indexed_pages}/${r.pages} pages; ${(r.failed_pages || []).length} failed)`];
+        return r.warnings || [];
+      });
       if (failed.length) setError(failed.map(f => f.name + ': ' + f.error).join(' | '));
-      setNotice(results.filter(r => r.status === 'ok').length + ' document(s) indexed. ' + details.join(' · '));
+      setNotice(`${indexedCount} document(s) indexed${partial.length ? ` (${partial.length} partial)` : ''}. ` + details.join(' · '));
       await refreshAll();
     } catch (err) { setError(err.message); }
     finally { setLoading(false); setUploading(false); }

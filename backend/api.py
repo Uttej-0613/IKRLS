@@ -4,18 +4,21 @@ from contextvars import ContextVar
 from threading import Lock
 from starlette.concurrency import run_in_threadpool
 from typing import List, Literal
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Query as QueryParam
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+import os
 from core.engine import IKRLSApp
-from core.tutor import provider_available
+from core.extractors import get_extraction_limits
+from core.ocr import check_ocr_capabilities
+from core.tutor import provider_available, provider_status
 from core.study_ai import generate as generate_study
 
-MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_FILE_SIZE_BYTES = int(os.getenv("IKRLS_MAX_FILE_MB", "50")) * 1024 * 1024
 
-app = FastAPI(title="IKRLS API", version="3.0.0")
+app = FastAPI(title="IKRLS API", version="4.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -54,6 +57,10 @@ class Query(BaseModel):
     allow_external_ai: bool = False
 
 
+class ConsentRequest(BaseModel):
+    allow_external_ai: bool
+
+
 class EvaluateRequest(BaseModel):
     documents: List[str] = Field(max_length=50)
     user_answer: str = Field(min_length=1, max_length=8000)
@@ -85,9 +92,31 @@ def health():
 
 @app.get("/api/capabilities")
 def capabilities():
-    return {"version":"3.0.0", "ai_tutor_configured": provider_available(), "knowledge_modes": ["pdf_only", "pdf_general"],
-            "external_ai_opt_in_required": True, "retrieval": "lexical hybrid + optional local semantic",
-            "study_tools": "extractive practice with optional AI generation"}
+    p_status = provider_status()
+    return {
+        "version": "4.0.0",
+        "ai_tutor_configured": p_status["configured"],
+        "provider": p_status,
+        "ocr": check_ocr_capabilities(),
+        "external_ai_consent": engine.get_consent(),
+        "knowledge_modes": ["pdf_only", "pdf_general"],
+        "external_ai_opt_in_required": True,
+        "retrieval": engine.retriever.retrieval_mode(),
+        "limits": get_extraction_limits(engine.public_limits),
+        "study_tools": "AI-grounded generation with extractive offline fallback",
+    }
+
+
+@app.get("/api/settings/consent")
+def get_consent():
+    return {"allow_external_ai": engine.get_consent()}
+
+
+@app.post("/api/settings/consent")
+def set_consent(payload: ConsentRequest):
+    engine.set_consent(payload.allow_external_ai)
+    return {"allow_external_ai": engine.get_consent()}
+
 
 def check_sources(sources):
     if sources is not None:
@@ -103,6 +132,11 @@ def documents():
         {
             "name": n,
             "pages": v["pages"],
+            "indexed_pages": v.get("indexed_pages", v["pages"]),
+            "failed_pages": v.get("failed_pages", []),
+            "warnings": v.get("warnings", []),
+            "status": v.get("status", "ok"),
+            "extraction_method": v.get("extraction_method", "native"),
             "type": v["type"],
             "words": v.get("words", len(v["text"].split())),
             "size_bytes": v.get("size_bytes", 0),
@@ -113,13 +147,19 @@ def documents():
 
 
 @app.post("/api/upload")
-async def upload(files: List[UploadFile] = File(...)):
+async def upload(
+    files: List[UploadFile] = File(...),
+    allow_external_ai: bool | None = QueryParam(default=None),
+):
     if not files:
         raise HTTPException(400, "No files provided")
     public = engine.public_limits
-    if public and len(files) > 3:
-        raise HTTPException(413, "Upload at most 3 files at a time.")
-    limit = 5 * 1024 * 1024 if public else MAX_FILE_SIZE_BYTES
+    max_batch = int(os.getenv("IKRLS_GUEST_MAX_UPLOAD_BATCH", "5"))
+    if public and len(files) > max_batch:
+        raise HTTPException(413, f"Upload at most {max_batch} files at a time.")
+    guest_mb = int(os.getenv("IKRLS_GUEST_MAX_FILE_MB", "5"))
+    limit = guest_mb * 1024 * 1024 if public else MAX_FILE_SIZE_BYTES
+    use_ai = engine.get_consent() if allow_external_ai is None else bool(allow_external_ai)
     results = []
     for f in files:
         try:
@@ -131,6 +171,7 @@ async def upload(files: List[UploadFile] = File(...)):
                 {
                     "name": f.filename or "unknown",
                     "status": "error",
+                    "error_type": "resource_limit",
                     "error": f"File exceeds {limit // (1024 * 1024)} MB size limit.",
                 }
             )
@@ -143,7 +184,11 @@ async def upload(files: List[UploadFile] = File(...)):
             def getvalue(self):
                 return self._data
 
-        results.extend(await run_in_threadpool(engine.ingest_files, [MemoryFile(f.filename or "document", data)]))
+        results.extend(
+            await run_in_threadpool(
+                lambda mf=MemoryFile(f.filename or "document", data): engine.ingest_files([mf], allow_external_ai=use_ai)
+            )
+        )
     return {"results": results, "documents": documents()}
 
 

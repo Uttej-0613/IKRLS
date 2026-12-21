@@ -50,13 +50,17 @@ def string_list(value, max_count=15):
 
 
 def parse_items(raw, mode, evidence, n):
-    if not isinstance(raw, str) or len(raw) > 30000:
+    if not isinstance(raw, str) or len(raw) > 40000:
         raise ValueError("Invalid study output")
-    data = json.loads(raw)
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        import re
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.I)
+    data = json.loads(cleaned)
     items = data.get("items") if isinstance(data, dict) else None
     if not isinstance(items, list) or not items:
         raise ValueError("Missing study output")
-    by_id = {h["citation_id"]:h for h in evidence}
+    by_id = {h["citation_id"]: h for h in evidence}
     out, references = [], {}
     for item in items[:n]:
         if not isinstance(item, dict):
@@ -68,10 +72,10 @@ def parse_items(raw, mode, evidence, n):
         for ref in refs[:6]:
             hit = by_id.get(ref.get("id")) if isinstance(ref, dict) else None
             quote = ref.get("quote") if isinstance(ref, dict) else None
-            if not hit or not isinstance(quote, str) or not 8 <= len(quote) <= 200 or quote not in hit["text"]:
+            if not hit or not isinstance(quote, str) or not tutor._quote_matches(quote, hit["text"]):
                 raise ValueError("Invalid study citation")
             ids.append(hit["citation_id"])
-            references[hit["citation_id"]] = {**hit, "quote": quote}
+            references[hit["citation_id"]] = {**hit, "quote": quote.strip()[:200]}
         if mode == "summary":
             result = {"summary": string(item.get("summary"), 5000), "key_points": string_list(item.get("key_points")), "topics": string_list(item.get("topics"))}
         elif mode == "topics":

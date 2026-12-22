@@ -236,3 +236,19 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .card {overflow-wrap:anywhere}
 .app-shell {height:100dvh}
 @media(max-width:640px){.topbar{padding:0 10px;gap:6px}.topbar-title{font-size:13px}.search-trigger kbd{display:none}.search-trigger{padding:6px;font-size:0}.topbar-right{gap:3px}.topbar-right .btn-secondary{font-size:0;padding:6px}.chat-scroll{padding:12px}.composer{padding:9px}.composer-actions select{flex:1;min-width:0;max-width:100%}.chips{padding:8px}.grid-cards{grid-template-columns:minmax(0,1fr)}.stats-grid{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}.split-pane.reader{max-height:45%;padding:12px}.msg-row.user .msg-bubble{max-width:95%}.hero-card{padding:22px}.drop-zone{padding:15px}.sidebar.mobile-open{box-shadow:0 0 0 100vmax #0007}}
+
+/* Keep the conversation visibly larger than the composer on all viewports. */
+.split-layout {flex:1; min-height:0; height:auto}
+.split-pane,.chat-scroll {min-height:0}
+.chat-scroll {padding:clamp(12px,2.5vw,28px);gap:20px}
+.msg-row,.composer-box {max-width:1000px}
+.msg-bubble {font-size:15px}
+.composer {flex:0 0 auto;padding:8px 14px}
+.composer-box {padding:8px 10px;gap:5px}
+.composer-box textarea {min-height:30px;max-height:100px;height:36px;resize:vertical}
+.chips {max-height:120px;overflow-y:auto;flex-shrink:0}
+.upload-status {align-items:center;gap:10px;flex-wrap:wrap}
+.upload-status span:nth-child(2) {flex:1;min-width:0;overflow-wrap:anywhere}
+.upload-consent {padding:12px;border:1px solid var(--border);border-radius:10px;margin:12px 0}
+.upload-consent small {display:block;color:var(--text-muted);margin-top:4px}
+@media(max-width:640px){.composer-box textarea{height:32px}.composer{padding:6px}.composer-actions{gap:4px}.composer-actions select{font-size:11px;padding:4px}.chips{max-height:72px}.msg-bubble{font-size:14px}}

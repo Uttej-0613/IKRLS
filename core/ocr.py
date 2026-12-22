@@ -144,6 +144,7 @@ def run_ocr(
             result = subprocess.run(
                 cmd,
                 input=png_bytes,
+                env={**os.environ, "OMP_THREAD_LIMIT": os.getenv("IKRLS_OCR_THREADS", "1")},
                 capture_output=True,
                 timeout=max(1, timeout),
                 check=True,
@@ -311,7 +312,7 @@ def ocr_pdf_page(
     # If standard OCR produced very low confidence or no text, retry once with handwriting-safe settings.
     if (
         not handwriting_safe
-        and result.get("status") == "ok"
+        and (result.get("status") == "ok" or result.get("error_type") in {ERR_EMPTY, ERR_TIMEOUT})
         and (not result.get("text", "").strip() or result.get("confidence", 0.0) < 45.0)
     ):
         alt = run_ocr(png_bytes, timeout=timeout, handwriting_safe=True, retries=0)
@@ -333,7 +334,7 @@ def _gemini_native_endpoint(base_url: str, model: str) -> str | None:
     parts = urlsplit(base_url.rstrip("/"))
     if parts.scheme != "https" or not parts.hostname:
         return None
-    if "generativelanguage.googleapis.com" in parts.hostname:
+    if parts.hostname == "generativelanguage.googleapis.com":
         clean_model = model.removeprefix("models/")
         return f"https://{parts.hostname}/v1beta/models/{clean_model}:generateContent"
     return None
@@ -612,6 +613,7 @@ def _parse_extraction_json(raw_text: str, requested_pages: list[int]) -> dict[st
             "error": "Unexpected multimodal extraction schema.",
         }
     pages_out: list[dict[str, Any]] = []
+    seen = set()
     for idx, item in enumerate(parsed):
         if not isinstance(item, dict):
             continue
@@ -621,6 +623,9 @@ def _parse_extraction_json(raw_text: str, requested_pages: list[int]) -> dict[st
         pno = item.get("page")
         if not isinstance(pno, int) or pno < 1:
             pno = requested_pages[idx] if idx < len(requested_pages) else requested_pages[-1]
+        if pno not in requested_pages or pno in seen:
+            continue
+        seen.add(pno)
         uncertainty = str(item.get("uncertainty") or "").strip()
         ctype = str(item.get("content_type") or "handwritten").strip().lower()
         if ctype not in {"handwritten", "scanned", "diagram", "table", "mixed", "text"}:

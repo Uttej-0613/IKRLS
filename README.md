@@ -85,12 +85,13 @@ IKRLS uses an operator-configured HTTPS OpenAI-compatible chat-completions endpo
 | `IKRLS_LLM_BASE_URL` | HTTPS provider API base, ending at e.g. its `/v1` namespace (no `/chat/completions`) |
 | `IKRLS_LLM_MODEL` | Provider's supported chat model ID |
 | `IKRLS_LLM_API_KEY` | Secret API key |
-| `IKRLS_AI_REQUESTS_PER_HOUR` | Process-wide provider call cap, default 30; also configure a provider-side quota |
+| `IKRLS_AI_REQUESTS_PER_HOUR` | Process-wide provider call cap, default 120; also configure a provider-side quota |
+| `IKRLS_ENABLE_REMOTE_EMBEDDINGS` | Set to 1 to enable consent-gated Gemini semantic embeddings, with a lexical fallback |
 | `IKRLS_EMBEDDING_MODEL_PATH` | Optional existing local sentence-transformers model directory |
 
 For local semantic retrieval, optionally install `sentence-transformers` and provision a model directory yourself. It is CPU-only, loads local files only, and is intentionally not installed on the free Render service. The lexical fallback is always available. Model downloads, semantic-model accuracy, external provider quality and charges are not verified by the default tests.
 
-The UI detects provider configuration through `/api/capabilities` without returning its credentials. Enable the external-AI checkbox only when you agree to share relevant excerpts and your question with that provider. Select Documents only to exclude general-knowledge output. When an external provider fails or outputs invalid citations, IKRLS falls back to evidence previews.
+The UI supports General AI, Documents only, and Documents + general AI. The UI detects provider configuration through `/api/capabilities` without returning its credentials. Enable the external-AI checkbox only when you agree to share relevant excerpts and your question with that provider. Select Documents only to exclude general-knowledge output. When a grounded response fails validation, IKRLS labels an evidence preview. General chat reports provider errors instead of returning a fake answer.
 
 ## Docker and Render
 
@@ -108,13 +109,32 @@ The Docker default runs the local single-user backend at http://localhost:8000. 
 - One instance, HTTPS, no persistent disk required for a disposable demo.
 - Use a free plan unless you explicitly decide to add paid resources.
 
-The public guest cookie is signed, HttpOnly, Secure and SameSite. Guests can clear their workspaces; data expires after 30 minutes of inactivity, server restart or redeploy. Limit 16 active guest workspaces; five documents per guest, 5 MB per file, at most three files in a request with an 11 MB body limit, 50 pages per PDF and bounded OCR on up to four scanned pages. Up to ten chats, twelve exchanges per chat. Partially OCR'd PDFs report warnings. No persistent account or backup is promised.
+The public guest cookie is signed, HttpOnly, Secure and SameSite. Guest workspaces are isolated and temporary: data normally expires after one hour of inactivity, or immediately after process restart/redeploy. Background document jobs are accepted with HTTP 202, processed in a bounded queue, and polled independently of conversation requests. Cancellation stops before the next file. In-progress files finish safely; there is no resumable transfer across a restart.
+
+Default resource controls (all configurable through server environment variables):
+
+| Variable | Default |
+| --- | --- |
+| `IKRLS_GUEST_MAX_FILE_MB` | 25 MiB/file |
+| `IKRLS_GUEST_MAX_DOCS` | 0 (no fixed document-count cap) |
+| `IKRLS_GUEST_MAX_WORKSPACE_MB` | 100 MiB cumulative uploaded file sizes |
+| `IKRLS_GUEST_MAX_UPLOAD_BATCH` | 5 files per job; additional batches allowed |
+| `IKRLS_GUEST_MAX_PDF_PAGES` | 150 |
+| `IKRLS_GUEST_MAX_OCR_PAGES` | 150 |
+| `IKRLS_GUEST_OCR_DEADLINE_SEC` | 300 seconds/document |
+| `IKRLS_UPLOAD_WORKERS` | 1 background extraction worker |
+| `IKRLS_MAX_PENDING_UPLOAD_JOBS` | 8 queued/running jobs process-wide |
+| `IKRLS_CHAT_WORKERS` | 2 independent AI/chat workers |
+| `IKRLS_GUEST_IDLE_SECONDS` | 3600 seconds |
+| `IKRLS_MAX_GUEST_SESSIONS` | 32 active guest workspaces |
+
+These safeguards are necessary on finite free hosting; the service does not promise unlimited storage, provider calls or CPU. The UI reports actual configured upload size and supported file extensions. Partially extracted PDFs report warnings and failed pages. Legacy DOC/PPT/XLS require LibreOffice; modern formats and PDF use their native parsers.
 
 Deleting a document removes current indexed data and detaches it from chat scope; previous chat text and source excerpts may still contain that data until the chat or workspace is cleared. Browser notes and optional quiz counts are stored separately in browser local storage. Avoid confidential or irreplaceable files.
 
 ## API and tests
 
-API docs: `/docs` in the local backend (the public demo uses a stricter CSP); `/api/health` and `/api/capabilities` expose status and capabilities. Key routes: `/api/upload`, `/api/search`, `/api/answer`, `/api/conversations`, `/api/learning`, `/api/evaluate`, and `DELETE /api/workspace`.
+API docs: `/docs` in the local backend (the public demo uses a stricter CSP); `/api/health` and `/api/capabilities` expose status and capabilities. Key routes: `POST /api/upload/jobs` (202 + job ID), `GET /api/upload/jobs/{id}` (progress/results), `DELETE /api/upload/jobs/{id}` (cancel), `/api/upload` (legacy synchronous API), `/api/search`, `/api/answer`, `/api/conversations`, `/api/learning`, `/api/evaluate`, and `DELETE /api/workspace`.
 
 ```bash
 python -m unittest discover -s tests -v

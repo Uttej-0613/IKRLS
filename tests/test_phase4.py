@@ -250,6 +250,7 @@ class Task2AiAndRagTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, fake_env):
             engine = IKRLSApp(Path(tmp) / "rag.db")
+            engine.set_consent(True)
             with patch.object(retriever, "_embed_gemini_batch", side_effect=fake_embed) as emb_mock:
                 engine.ingest_files([
                     MemoryFile("net.txt", b"The OSI network layer routes packets between hosts."),

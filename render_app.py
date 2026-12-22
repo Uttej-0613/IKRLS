@@ -21,10 +21,11 @@ from tempfile import SpooledTemporaryFile
 from starlette.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from backend.api import app as inner, request_engine
+from backend import jobs
 from core.engine import IKRLSApp
 
 COOKIE = "__Host-ikrls_guest"
-IDLE_SECONDS = 30 * 60
+IDLE_SECONDS = int(os.getenv("IKRLS_GUEST_IDLE_SECONDS", "3600"))
 MAX_SESSIONS = int(os.getenv('IKRLS_MAX_GUEST_SESSIONS', '32'))
 MAX_INFLIGHT = int(os.getenv('IKRLS_MAX_INFLIGHT', '24'))
 MAX_PER_SESSION_INFLIGHT = int(os.getenv('IKRLS_MAX_PER_SESSION_INFLIGHT', '12'))
@@ -46,7 +47,9 @@ class Guest:
 
 guests: dict[str, Guest] = {}
 inflight = 0
-workers = asyncio.Semaphore(2)
+uploads_receiving = 0
+workers = asyncio.Semaphore(jobs.env_int("IKRLS_CHAT_WORKERS", 2))
+legacy_upload_workers = asyncio.Semaphore(1)
 
 
 def sign(value: str) -> str:
@@ -74,7 +77,7 @@ def read_cookie(headers: dict) -> str | None:
 def prune() -> None:
     now = time.monotonic()
     for key, guest in list(guests.items()):
-        if not guest.active and now - guest.last_seen >= IDLE_SECONDS:
+        if not guest.active and not (guest.engine and jobs.active(guest.engine)) and now - guest.last_seen >= IDLE_SECONDS:
             del guests[key]
             # SQLite connections close after each operation. Nothing is shared
             # with the local/owner DB, and the filename is server-generated.
@@ -145,11 +148,11 @@ async def bounded_body(receive, limit, idle_timeout):
 
 
 def request_body_limit(path):
-    if path != "/api/upload":
+    if path not in {"/api/upload", "/api/upload/jobs"}:
         return 16 * 1024
     # Per-file cap and per-batch cap must agree with backend.api. The extra
     # 2 MiB covers multipart boundaries; operators may override the total.
-    file_mb = max(1, int(os.getenv("IKRLS_GUEST_MAX_FILE_MB", "5")))
+    file_mb = max(1, int(os.getenv("IKRLS_GUEST_MAX_FILE_MB", "25")))
     batch = max(1, int(os.getenv("IKRLS_GUEST_MAX_UPLOAD_BATCH", "5")))
     default_mb = file_mb * batch + 2
     total_mb = max(1, int(os.getenv("IKRLS_GUEST_MAX_REQUEST_MB", str(default_mb))))
@@ -166,7 +169,7 @@ def is_expensive(path, method):
 
 
 async def app(scope, receive, send):
-    global inflight
+    global inflight, uploads_receiving
     if scope["type"] == "lifespan":
         task = asyncio.create_task(sweeper())
         try:
@@ -229,7 +232,9 @@ async def app(scope, receive, send):
     prune()
     key = cookie.split(".")[0]
     guest = guests.get(key)
-    if inflight >= MAX_INFLIGHT:
+    upload_request = method == "POST" and path in {"/api/upload", "/api/upload/jobs"}
+    heavy = is_expensive(path, method) or upload_request
+    if inflight >= MAX_INFLIGHT + (0 if heavy else 8):
         return await error(scope, receive, wrapped_send, 503,
                            "IKRLS is handling concurrent requests. Retry soon.", retry_after=2)
     if guest is None:
@@ -238,7 +243,7 @@ async def app(scope, receive, send):
                                "All guest workspaces are busy. Retry later.", retry_after=15)
         guest = Guest(Path(ROOT.name) / (key + ".db"), time.monotonic())
         guests[key] = guest
-    if guest.active >= MAX_PER_SESSION_INFLIGHT:
+    if guest.active >= MAX_PER_SESSION_INFLIGHT + (0 if heavy else 4):
         return await error(scope, receive, wrapped_send, 503,
                            "This workspace has too many concurrent requests.", retry_after=2)
 
@@ -256,24 +261,22 @@ async def app(scope, receive, send):
                                "IKRLS workspace write rate limit reached.", retry_after=retry)
         guest.requests.append(now)
 
+    if upload_request and uploads_receiving >= jobs.env_int("IKRLS_MAX_CONCURRENT_UPLOAD_TRANSFERS", 3):
+        return await error(scope, receive, wrapped_send, 503, "Upload transfers are busy. Retry shortly.", retry_after=5)
+    if upload_request:
+        uploads_receiving += 1
     guest.active += 1
     inflight += 1
     try:
         async with AsyncExitStack() as stack:
-            # Only expensive work uses scarce CPU/LLM worker slots.
-            if is_expensive(path, method):
-                await stack.enter_async_context(workers)
-            # Protect document mutations; lightweight conversation and
-            # capability endpoints must be able to run during ingestion.
-            if path in {"/api/upload", "/api/reindex", "/api/documents"} and method != "GET":
-                await stack.enter_async_context(guest.lock)
             limit = request_body_limit(path)
             try:
                 length = int(headers.get(b"content-length", b"0"))
                 if length < 0 or length > limit:
                     raise BodyTooLarge()
                 idle_timeout = max(10, int(os.getenv("IKRLS_UPLOAD_IDLE_TIMEOUT_SEC", "60")))
-                replay, spool = await bounded_body(receive, limit, idle_timeout)
+                async with asyncio.timeout(jobs.env_int("IKRLS_UPLOAD_TRANSFER_TIMEOUT_SEC", 300) if upload_request else 30):
+                    replay, spool = await bounded_body(receive, limit, idle_timeout)
             except (BodyTooLarge, ValueError):
                 return await error(scope, receive, wrapped_send, 413,
                                    "Request exceeds configured guest upload size.")
@@ -288,6 +291,21 @@ async def app(scope, receive, send):
                         if guest.engine is None:
                             guest.engine = await run_in_threadpool(
                                 lambda: IKRLSApp(db_path=guest.path, public_limits=True))
+                document_mutation = method != "GET" and (
+                    path in {"/api/upload", "/api/reindex", "/api/documents", "/api/workspace"}
+                    or path.startswith("/api/documents/"))
+                if document_mutation:
+                    if jobs.active(guest.engine):
+                        return await error(scope, receive, wrapped_send, 409,
+                                           "Document processing is active. Wait or cancel the upload before changing documents.")
+                    await stack.enter_async_context(guest.engine.document_lock)
+                # Acquire expensive slots only once body reception and guest initialization have finished.
+                if method == "POST" and path.startswith("/api/conversations/") and path.endswith(("/messages", "/regenerate")):
+                    # A per-session, single chat writer prevents duplicated exchanges without
+                    # blocking reads, ingestion or other guest sessions.
+                    await stack.enter_async_context(guest.lock)
+                if is_expensive(path, method):
+                    await stack.enter_async_context(legacy_upload_workers if path == "/api/upload" else workers)
                 token = request_engine.set(guest.engine)
                 try:
                     await inner(scope, replay, wrapped_send)
@@ -299,3 +317,5 @@ async def app(scope, receive, send):
         guest.last_seen = time.monotonic()
         guest.active -= 1
         inflight -= 1
+        if upload_request:
+            uploads_receiving -= 1

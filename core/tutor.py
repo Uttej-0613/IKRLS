@@ -114,8 +114,8 @@ def provider_status() -> dict[str, Any]:
         "configured": True,
         "model": model,
         "host": parts.hostname,
-        "is_gemini": "generativelanguage.googleapis.com" in (parts.hostname or ""),
-        "multimodal_supported": "generativelanguage.googleapis.com" in (parts.hostname or ""),
+        "is_gemini": parts.hostname == "generativelanguage.googleapis.com",
+        "multimodal_supported": parts.hostname == "generativelanguage.googleapis.com",
         "remote_embeddings_enabled": os.getenv("IKRLS_ENABLE_REMOTE_EMBEDDINGS", "0").strip().lower() in {"1", "true", "yes"},
         "streaming_supported": True,
     }
@@ -179,8 +179,6 @@ def request_model(system: str, payload: Any, *, max_tokens: int = 2048, temperat
     if not config:
         raise ProviderError("AI tutor provider is not configured.", error_type="missing_config", retryable=False)
     base, model, key = config
-    _check_budget()
-
     timeout = max(5, min(120, int(os.getenv("IKRLS_LLM_TIMEOUT_SEC", "35"))))
     user_content = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
     body = json.dumps({
@@ -195,6 +193,7 @@ def request_model(system: str, payload: Any, *, max_tokens: int = 2048, temperat
 
     last_err: ProviderError | None = None
     for attempt in range(max(1, retries + 1)):
+        _check_budget()
         req = urllib.request.Request(
             base + "/chat/completions",
             data=body,
@@ -245,8 +244,6 @@ def request_model_messages(messages: list[dict[str, str]], *, max_tokens: int = 
     if not config:
         raise ProviderError("AI tutor provider is not configured.", error_type="missing_config", retryable=False)
     base, model, key = config
-    _check_budget()
-
     timeout = max(5, min(120, int(os.getenv("IKRLS_LLM_TIMEOUT_SEC", "35"))))
     body = json.dumps({
         "model": model,
@@ -257,6 +254,7 @@ def request_model_messages(messages: list[dict[str, str]], *, max_tokens: int = 
 
     last_err: ProviderError | None = None
     for attempt in range(max(1, retries + 1)):
+        _check_budget()
         req = urllib.request.Request(
             base + "/chat/completions",
             data=body,

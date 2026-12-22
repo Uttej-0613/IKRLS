@@ -105,8 +105,8 @@ def get_extraction_limits(public_limits: bool = False) -> dict[str, int]:
     if public_limits:
         return {
             "max_pdf_pages": _env_int("IKRLS_GUEST_MAX_PDF_PAGES", 150),
-            "max_ocr_pages": _env_int("IKRLS_GUEST_MAX_OCR_PAGES", 40),
-            "ocr_deadline_sec": _env_int("IKRLS_GUEST_OCR_DEADLINE_SEC", 90),
+            "max_ocr_pages": _env_int("IKRLS_GUEST_MAX_OCR_PAGES", 150),
+            "ocr_deadline_sec": _env_int("IKRLS_GUEST_OCR_DEADLINE_SEC", 300),
             "ocr_page_timeout_sec": _env_int("IKRLS_OCR_PAGE_TIMEOUT_SEC", 12),
             "max_zip_entries": _env_int("IKRLS_GUEST_MAX_ZIP_ENTRIES", 1000),
             "max_zip_total_bytes": _env_int("IKRLS_GUEST_MAX_ZIP_MB", 40) * 1024 * 1024,
@@ -116,7 +116,7 @@ def get_extraction_limits(public_limits: bool = False) -> dict[str, int]:
             "max_xlsx_cols": _env_int("IKRLS_MAX_XLSX_COLS", 100),
             "max_xlsx_cells": _env_int("IKRLS_MAX_XLSX_CELLS", 100_000),
             "multimodal_batch_size": _env_int("IKRLS_MULTIMODAL_BATCH_SIZE", 4),
-            "max_multimodal_pages": _env_int("IKRLS_GUEST_MAX_MULTIMODAL_PAGES", 40),
+            "max_multimodal_pages": _env_int("IKRLS_GUEST_MAX_MULTIMODAL_PAGES", 150),
         }
     return {
         "max_pdf_pages": _env_int("IKRLS_MAX_PDF_PAGES", 500),
@@ -357,6 +357,8 @@ def _extract_pdf(
     if visual_pages:
         deadline = time.monotonic() + limits["ocr_deadline_sec"]
         remaining_visual: list[int] = []
+        # Reserve time for local OCR if the remote provider is slow or quota-limited.
+        remote_deadline = min(deadline, time.monotonic() + limits["ocr_deadline_sec"] * .65)
         provider_ready = allow_external_ai and bool(os.getenv("IKRLS_LLM_API_KEY", "").strip() and os.getenv("IKRLS_LLM_MODEL", "").strip())
 
         # B1: Try Gemini multimodal extraction FIRST when user consented and provider is configured.
@@ -378,11 +380,13 @@ def _extract_pdf(
             if len(data) <= 15 * 1024 * 1024 and "generativelanguage.googleapis.com" in os.getenv("IKRLS_LLM_BASE_URL", ""):
                 from pypdf import PdfWriter
                 for start in range(0, len(to_process), batch_size):
-                    if time.monotonic() >= deadline:
+                    if time.monotonic() >= remote_deadline:
                         mm_failed_pages.extend(to_process[start:])
                         warnings.append("Multimodal extraction deadline reached; remaining pages queued for fallback/retry.")
                         break
                     batch = to_process[start:start + batch_size]
+                    if progress_cb:
+                        progress_cb({"stage": "multimodal", "page": batch[0], "total_pages": page_count, "indexed_pages": len(segments_by_page)})
                     try:
                         writer = PdfWriter()
                         for p in batch:
@@ -393,13 +397,15 @@ def _extract_pdf(
                         res = gemini_extract_pdf(
                             sub_buf.getvalue(),
                             local_nums,
-                            timeout=max(15, min(60, int(deadline - time.monotonic()))),
+                            timeout=max(15, min(60, int(remote_deadline - time.monotonic()))),
                         )
                         if res["status"] == "ok":
                             got_pages: set[int] = set()
                             for item in res["pages"]:
                                 local_idx = item["page"] - 1
-                                orig_page = batch[local_idx] if 0 <= local_idx < len(batch) else batch[0]
+                                if not 0 <= local_idx < len(batch):
+                                    continue
+                                orig_page = batch[local_idx]
                                 seg = {
                                     "page": orig_page,
                                     "section": item.get("heading") or f"Page {orig_page}",
@@ -421,7 +427,7 @@ def _extract_pdf(
                         else:
                             err_type = res.get("error_type") or ERR_RENDER
                             warnings.append(f"Multimodal batch (pages {batch[0]}–{batch[-1]}): {res.get('error')}")
-                            if err_type in {ERR_AUTH, ERR_QUOTA}:
+                            if err_type in {ERR_AUTH, ERR_QUOTA, "invalid_model"}:
                                 mm_failed_pages.extend(to_process[start:])
                                 break
                             mm_failed_pages.extend(batch)
@@ -435,7 +441,7 @@ def _extract_pdf(
                     pdf_path = Path(tf.name)
                 try:
                     for start in range(0, len(to_process), batch_size):
-                        if time.monotonic() >= deadline:
+                        if time.monotonic() >= remote_deadline:
                             mm_failed_pages.extend(to_process[start:])
                             break
                         batch = to_process[start:start + batch_size]
@@ -450,7 +456,7 @@ def _extract_pdf(
                                     warnings.append(f"Page {p}: {err.get('error')}")
                         if not page_items:
                             continue
-                        res = gemini_extract_images(page_items, timeout=max(15, min(60, int(deadline - time.monotonic()))))
+                        res = gemini_extract_images(page_items, timeout=max(15, min(60, int(remote_deadline - time.monotonic()))))
                         if res["status"] == "ok":
                             got_pages = set()
                             for item in res["pages"]:
@@ -476,12 +482,12 @@ def _extract_pdf(
                         else:
                             warnings.append(f"Multimodal image batch: {res.get('error')}")
                             mm_failed_pages.extend([p for p, _, _ in page_items])
-                            if res.get("error_type") in {ERR_AUTH, ERR_QUOTA}:
+                            if res.get("error_type") in {ERR_AUTH, ERR_QUOTA, "invalid_model"}:
                                 mm_failed_pages.extend(to_process[start + batch_size:])
                                 break
                 finally:
                     pdf_path.unlink(missing_ok=True)
-            remaining_visual = mm_failed_pages
+            remaining_visual = [p for p in visual_pages if p not in segments_by_page]
         else:
             remaining_visual = visual_pages
 
@@ -523,6 +529,8 @@ def _extract_pdf(
                         })
                         warnings.append(f"Page {p}: OCR processing deadline reached.")
                         continue
+                    if progress_cb:
+                        progress_cb({"stage": "ocr", "page": p, "total_pages": page_count, "indexed_pages": len(segments_by_page)})
                     ocr_done += 1
                     per_page_timeout = max(2, min(limits["ocr_page_timeout_sec"], int(left)))
                     res = ocr_pdf_page(data, p, timeout=per_page_timeout, pdf_path=pdf_path)

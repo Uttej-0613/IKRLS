@@ -11,9 +11,9 @@ const StudyAnswer = lazy(() => import('./StudyAnswer.jsx'));
 const API = import.meta.env.VITE_API_URL || '';
 
 async function api(path, options = {}) {
-  const r = await fetch(`${API}${path}`, options);
+  const r = await fetch(`${API}${path}`, { ...options, signal: options.signal || AbortSignal.timeout(120000) });
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : (r.status === 422 ? 'Please check the input length and required fields.' : 'Request failed. Please retry.'));
+  if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : (r.status === 422 ? 'Please check the input length and required fields.' : 'Request failed (HTTP ' + r.status + '). Please retry.'));
   return data;
 }
 
@@ -57,6 +57,10 @@ function App() {
   const [notice, setNotice] = useState('');
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [jobId, setJobId] = useState(null);
+  const [jobStatus, setJobStatus] = useState(null);
+  const [limits, setLimits] = useState({});
+  const uploadBusy = useRef(false);
   const [evaluationQuestion, setEvaluationQuestion] = useState('');
   const [evaluationAnswer, setEvaluationAnswer] = useState('');
   const [evaluation, setEvaluation] = useState(null);
@@ -120,8 +124,9 @@ function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ allow_external_ai: checked }),
       });
-    } catch {
-      // Keep local toggle even if persistence call fails transiently.
+    } catch (e) {
+      setAllowAI(!checked);
+      setError('Could not save AI consent: ' + e.message);
     }
   };
   const externalConsent = <label className="ai-consent">
@@ -161,12 +166,19 @@ function App() {
   };
 
   useEffect(() => {
-    refreshAll();
-    api('/api/health').then((health) => setGuestMode(health.guest === true)).catch(() => {});
-    api('/api/capabilities').then(c => {
+    // Initialize the guest session before starting parallel reads.
+    api('/api/capabilities').then(async c => {
       setAiConfigured(c.ai_tutor_configured === true);
+      setLimits(c.limits || {});
       if (typeof c.external_ai_consent === 'boolean') setAllowAI(c.external_ai_consent);
-    }).catch(() => {});
+      await refreshAll();
+      if (c.background_uploads) {
+        const jobs = await api('/api/upload/jobs');
+        const current = jobs.find(j => ['receiving','queued','processing','indexing'].includes(j.state));
+        if (current) { uploadBusy.current = true; setUploading(true); setJobId(current.id); setJobStatus(current); }
+      }
+    }).catch(e => setError('Workspace could not initialize: ' + e.message));
+    api('/api/health').then((health) => setGuestMode(health.guest === true)).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -255,6 +267,7 @@ function App() {
         body: JSON.stringify({ question: q, k: 8, mode: explanationMode, knowledge_mode: knowledgeMode, allow_external_ai: allowAI }),
       });
       setActiveConv(updated);
+      if (updated.provider_error_type) setNotice("AI provider unavailable · showing evidence preview, not a generated answer.");
       if (!textOverride) setInput('');
       setConversations((prev) => {
         const exists = prev.some((c) => c.id === updated.id);
@@ -267,30 +280,78 @@ function App() {
     }
   };
 
+  const finishUpload = async (job) => {
+    const results = job.results || [];
+    const failed = results.filter(r => r.status === 'error');
+    const partial = results.filter(r => r.status === 'partial');
+    const indexedCount = results.filter(r => ['ok', 'partial'].includes(r.status)).length;
+    const details = results.flatMap(r => {
+      if (r.status === 'duplicate') return [r.name + ': already indexed as ' + r.duplicate_of];
+      if (r.status === 'partial') return [r.name + ': partially indexed (' + r.indexed_pages + '/' + r.pages + ' pages)'];
+      return [];
+    });
+    if (failed.length || job.error) setError([job.error, ...failed.map(f => f.name + ': ' + f.error)].filter(Boolean).join(' | '));
+    setNotice(indexedCount + ' document(s) indexed' + (partial.length ? ' (' + partial.length + ' partial)' : '') + (job.state === 'cancelled' ? ' · Upload cancelled.' : '.') + ' ' + details.join(' · '));
+    try { setDocs(await api('/api/documents')); }
+    catch (e) { setError(e.message); }
+  };
+
+  useEffect(() => {
+    if (!jobId) return;
+    let stopped = false, timer, failures = 0;
+    const started = Date.now();
+    const poll = async () => {
+      try {
+        const job = await api('/api/upload/jobs/' + jobId, {signal: AbortSignal.timeout(15000)});
+        if (stopped) return;
+        failures = 0;
+        setJobStatus(job);
+        if (['completed','failed','cancelled'].includes(job.state)) {
+          await finishUpload(job);
+          if (!stopped) { setJobId(null); setUploading(false); uploadBusy.current = false; }
+          return;
+        }
+        if (Date.now() - started > 30 * 60 * 1000) throw new Error('Processing still active. Refresh to reconnect to the job.');
+        timer = setTimeout(poll, job.state === 'queued' ? 3000 : 1500);
+      } catch (e) {
+        if (stopped) return;
+        if (++failures < 4 && Date.now() - started < 30 * 60 * 1000) timer = setTimeout(poll, failures * 3000);
+        else { setError('Unable to check upload status. Refresh to reconnect. ' + e.message); setJobId(null); setUploading(false); uploadBusy.current = false; }
+      }
+    };
+    poll();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [jobId]);
+
+  const cancelUpload = async () => {
+    if (!jobId) return;
+    try {
+      await api('/api/upload/jobs/' + jobId, {method:'DELETE'});
+      setNotice('Cancellation requested. The current file will finish safely.');
+    } catch (e) { setError(e.message); }
+  };
+
   const uploadFiles = async (e) => {
     const files = [...(e.dataTransfer?.files || e.target?.files || [])];
     if (e.target?.type === 'file') e.target.value = '';
-    if (!files.length || loading) return;
-    // Server-side upload validation uses configured resource limits.
-    setUploading(true); setLoading(true); setNotice(''); setError('');
+    if (!files.length || uploadBusy.current) return;
+    if (limits.max_upload_batch && files.length > limits.max_upload_batch) {
+      setError('Choose up to ' + limits.max_upload_batch + ' files per batch; upload more after this batch.');
+      return;
+    }
+    if (limits.max_file_mb && files.some(f => f.size > limits.max_file_mb * 1024 * 1024)) {
+      setError('A file exceeds the server’s ' + limits.max_file_mb + ' MB resource limit.'); return;
+    }
+    uploadBusy.current = true; setUploading(true); setJobStatus(null); setNotice(''); setError('');
     try {
       const fd = new FormData();
       files.forEach(f => fd.append('files', f));
-      const res = await api(`/api/upload?allow_external_ai=${allowAI ? 'true' : 'false'}`, { method: 'POST', body: fd });
-      const results = res.results || [];
-      const failed = results.filter(r => r.status === 'error');
-      const partial = results.filter(r => r.status === 'partial');
-      const indexedCount = results.filter(r => r.status === 'ok' || r.status === 'partial').length;
-      const details = results.flatMap(r => {
-        if (r.status === 'duplicate') return [r.name + ': already indexed as ' + r.duplicate_of];
-        if (r.status === 'partial') return [`${r.name}: partially indexed (${r.indexed_pages}/${r.pages} pages; ${(r.failed_pages || []).length} failed)`];
-        return r.warnings || [];
-      });
-      if (failed.length) setError(failed.map(f => f.name + ': ' + f.error).join(' | '));
-      setNotice(`${indexedCount} document(s) indexed${partial.length ? ` (${partial.length} partial)` : ''}. ` + details.join(' · '));
-      await refreshAll();
-    } catch (err) { setError(err.message); }
-    finally { setLoading(false); setUploading(false); }
+      const res = await api('/api/upload/jobs?allow_external_ai=' + allowAI, { method: 'POST', body: fd });
+      setJobId(res.id); setJobStatus(res);
+    } catch (err) {
+      setError('Upload could not be queued: ' + err.message);
+      setUploading(false); uploadBusy.current = false;
+    }
   };
 
   const regenerate = async () => {
@@ -308,7 +369,7 @@ function App() {
   };
 
   const resetWorkspace = async () => {
-    if (loading || !window.confirm('Delete all documents and chats from this workspace? Browser notes and progress are separate.')) return;
+    if (loading || uploading || !window.confirm('Delete all documents and chats from this workspace? Browser notes and progress are separate.')) return;
     try {
       await api('/api/workspace', {method:'DELETE'});
       setActiveConv(null); setPreviewDoc(null); setStudyResult(null); setStudyDocs([]); setSelectedDocs([]);
@@ -475,7 +536,7 @@ function App() {
               hidden
               type="file"
               multiple
-              accept=".pdf,.doc,.docx,.txt,.rtf,.odt,.ppt,.pptx,.xls,.xlsx,.csv,.png,.jpg,.jpeg,.webp,.tiff,.bmp,.md,.html,.htm,.json"
+              accept={limits.supported_extensions?.join(",") || undefined}
               onChange={uploadFiles}
             />
           </label>
@@ -517,11 +578,15 @@ function App() {
 
         {error && <div className="banner-err" role="alert">{error}<button className="icon-btn" aria-label="Dismiss error" onClick={() => setError('')}><X size={14}/></button></div>}
         {notice && <div className="banner-notice" role="status">{notice}<button className="icon-btn" aria-label="Dismiss notice" onClick={() => setNotice('')}><X size={14}/></button></div>}
-        {uploading && <div className="status-strip" role="status"><span className="spinner"/> Uploading and indexing files…</div>}
+        {uploading && <div className="status-strip upload-status" role="status"><span className="spinner"/>
+          <span>{!jobStatus ? 'Sending files…' : jobStatus.state === 'queued' ? 'Files received · waiting for a processing slot' :
+            (jobStatus.progress?.filename || 'Processing files') + ' · ' + (jobStatus.progress?.stage || jobStatus.state) +
+            (jobStatus.progress?.page ? ' · page ' + jobStatus.progress.page + '/' + jobStatus.progress.total_pages : '') +
+            (jobStatus.files ? ' · ' + jobStatus.completed_files + '/' + jobStatus.files.length + ' files finished' : '')}</span>
+          {jobId && <button className="btn-secondary" onClick={cancelUpload}>Cancel</button>}</div>}
         {guestMode && (
           <div role="note" style={{ padding: '8px 16px', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
-            Free guest workspace · No login required. Documents and chats expire after 30 minutes of inactivity
-            or a server restart. Up to 5 documents, 5 MB per file. Avoid uploading confidential files. <button className="inline-action" onClick={resetWorkspace}>Clear workspace</button>
+            Free guest workspace · No login required. Temporary data may expire or be lost on restart. <button className="inline-action" disabled={uploading} onClick={resetWorkspace}>Clear workspace</button>
           </div>
         )}
 
@@ -545,19 +610,20 @@ function App() {
                       hidden
                       type="file"
                       multiple
-                      accept=".pdf,.doc,.docx,.txt,.rtf,.odt,.ppt,.pptx,.xls,.xlsx,.csv,.png,.jpg,.jpeg,.webp,.tiff,.bmp,.md,.html,.htm,.json"
+                      accept={limits.supported_extensions?.join(",") || undefined}
                       onChange={uploadFiles}
                     />
                   </label>
                 </div>
               </div>
 
+              <div className="upload-consent">{externalConsent}<small>Enable AI for handwriting, diagrams, and original AI answers. Local OCR remains available without consent.</small></div>
               <div className={'drop-zone ' + (dragging ? 'dragging' : '')}
                 onDragOver={e => {e.preventDefault(); setDragging(true);}}
                 onDragLeave={() => setDragging(false)}
                 onDrop={e => {e.preventDefault(); setDragging(false); uploadFiles(e);}}>
                 <FileText size={25}/><div><b>Drop study materials here</b><small>PDF, Word, slides, spreadsheets, notes and images</small></div>
-                <label className="btn-secondary">Browse files<input aria-label="Upload study files" type="file" multiple hidden accept=".pdf,.docx,.pptx,.xlsx,.csv,.txt,.md,.png,.jpg,.jpeg,.odt,.rtf" onChange={uploadFiles}/></label>
+                <label className="btn-secondary">Browse files<input aria-label="Upload study files" type="file" multiple hidden accept={limits.supported_extensions?.join(",") || undefined} onChange={uploadFiles}/></label>
               </div>
               <div className="stats-grid">
                 <div className="stat-card"><small>Uploaded Documents</small><b>{docs.length}</b></div>
@@ -705,7 +771,7 @@ function App() {
                   <div ref={chatEndRef} />
                 </div>
 
-                {loading && !uploading && <div className="status-strip" role="status"><span className="spinner"/>Retrieving evidence and preparing the answer…</div>}
+                {loading && <div className="status-strip" role="status"><span className="spinner"/>Retrieving evidence and preparing the answer…</div>}
                 <div className="composer">
                   <div className="composer-box">
                     <textarea
@@ -718,7 +784,8 @@ function App() {
                           sendMessage();
                         }
                       }}
-                      placeholder="Ask anything about your study materials... (Enter to send, Shift+Enter for new line)"
+                      placeholder="Ask anything… (Enter to send)"
+                      rows={1}
                     />
                     <div className="composer-actions">
                       <select
@@ -728,6 +795,7 @@ function App() {
                         {LEARNING_MODES.map((m) => <option key={m}>{m}</option>)}
                       </select>
                       <select aria-label="Knowledge mode" value={knowledgeMode} onChange={e => setKnowledgeMode(e.target.value)}>
+                        <option value="general">General AI (no document context)</option>
                         <option value="pdf_general">Documents + general AI</option>
                         <option value="pdf_only">Documents only</option>
                       </select>

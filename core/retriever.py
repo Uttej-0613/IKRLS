@@ -66,7 +66,7 @@ def _gemini_embed_config() -> tuple[str, str, str] | None:
     base = os.getenv("IKRLS_LLM_BASE_URL", "").strip().rstrip("/")
     model = os.getenv("IKRLS_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL).strip().removeprefix("models/")
     parts = urlsplit(base)
-    if key and model and parts.scheme == "https" and parts.hostname and "generativelanguage.googleapis.com" in parts.hostname:
+    if key and model and parts.scheme == "https" and parts.hostname and parts.hostname == "generativelanguage.googleapis.com":
         url = f"https://{parts.hostname}/v1beta/models/{model}:batchEmbedContents"
         return url, model, key
     return None
@@ -160,7 +160,7 @@ class TfidfRetriever:
             return "hybrid_local_semantic"
         return "hybrid_lexical_bm25_tfidf_char_rrf"
 
-    def fit(self, chunks: list[dict[str, Any]]):
+    def fit(self, chunks: list[dict[str, Any]], allow_remote: bool = True):
         self.clear()
         self.chunks = list(chunks)
         if not self.chunks:
@@ -200,7 +200,7 @@ class TfidfRetriever:
                 self.embeddings = None
 
         # Real semantic vector channel 2: opt-in Gemini embeddings (batched + SQLite cached)
-        gem_cfg = _gemini_embed_config()
+        gem_cfg = _gemini_embed_config() if allow_remote else None
         if gem_cfg:
             url, model, key = gem_cfg
             self._fit_gemini_embeddings(texts, url, model, key)
@@ -212,6 +212,7 @@ class TfidfRetriever:
             cached = self.storage.get_cached_embeddings(hashes, model)
 
         missing_indices = [i for i, h in enumerate(hashes) if h not in cached]
+        missing_indices = missing_indices[:max(1, int(os.getenv("IKRLS_EMBEDDING_MAX_CHUNKS_PER_FIT", "128")))]
         new_entries: list[tuple[str, str, bytes]] = []
         vecs_by_idx: dict[int, np.ndarray] = {}
         for i, h in enumerate(hashes):
@@ -252,7 +253,7 @@ class TfidfRetriever:
             return res[0] if res else None
         return None
 
-    def search(self, query: str, k: int = 5, min_score: float = 0.03, sources: list[str] | None = None):
+    def search(self, query: str, k: int = 5, min_score: float = 0.03, sources: list[str] | None = None, allow_remote: bool = True):
         if not self.chunks or not query.strip() or k <= 0:
             return []
         allowed = set(sources) if sources is not None else None
@@ -277,7 +278,7 @@ class TfidfRetriever:
         semantic = np.zeros(n)
         has_semantic = False
         if self.embeddings is not None and self.semantic_provider:
-            q_vec = self._embed_query(query)
+            q_vec = self._embed_query(query) if allow_remote or self.semantic_provider != "gemini" else None
             if q_vec is not None and q_vec.shape[0] == self.embeddings.shape[1]:
                 semantic = self.embeddings @ q_vec
                 has_semantic = True

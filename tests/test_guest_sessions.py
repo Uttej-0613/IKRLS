@@ -2,6 +2,8 @@
 import asyncio
 import time
 import unittest
+import os
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 import render_app as public
 
@@ -55,6 +57,7 @@ class GuestTests(unittest.TestCase):
         self.assertNotEqual(self.b.cookies.get(public.COOKIE, domain="test.example", path="/"), cookie)
         self.assertEqual(self.a.delete("/api/documents", headers={"Origin": "https://evil.example"}).status_code, 403)
 
+    @patch.dict(os.environ, {"IKRLS_GUEST_MAX_FILE_MB": "5", "IKRLS_GUEST_MAX_DOCS": "5"})
     def test_expiry_and_limits(self):
         self.a.get("/api/documents")
         key = self.a.cookies.get(public.COOKIE).split(".")[0]

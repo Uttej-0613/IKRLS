@@ -67,3 +67,18 @@
 - Remaining: full durable async upload queue, true streaming ingestion, load testing, and live handwritten-PDF/Gemini validation. Free-tier resource ceilings still apply.
 
 - Added targeted middleware regression tests (`tests/test_render_hotfix.py`) for read/write rate separation, upload body sizing, worker classification and spool replay. These are committed but were not executed in the current connector environment; production deploy and functional verification remain required.
+
+## 2026-12-22 — IKRLS 4.0 release candidate: background ingestion and AI reliability
+
+Based on remote main b07a3eb9526c7df744507e2583de15312d1d8f8a. Direct public HTTP checks returned Render 502/no-deploy or timed out before changes, even though Render reported the prior build live. This is distinct from earlier application 429s; no unsupported claim about external routing cause is made.
+
+Confirmed code defects: synchronous OCR/index fitting in upload HTTP request; one shared expensive-work lane; global chat loading state during upload; old hardcoded guest limit text; no job recovery/progress; remote embeddings could transmit document chunks with no workspace consent; retriever mutated in place; low CPU budget spent on Tesseract multi-threading; remote OCR could consume the whole extraction deadline.
+
+Changes: bounded disk-staged upload jobs with workspace-owned status and cancellation; independent chat lane and lightweight-request reserve; safe transfer and size bounds; immutable index snapshot; configurable document-count and storage controls; default 25 MiB/file, 150 PDF/OCR pages, 300s extraction deadline; one-thread OCR; multimodal fallback time reservation; strict page mapping and provider hostname; consent-gated semantic vectors and bounded fit calls; general AI mode, classified provider failure, visible consent, progress and compact chat UI. Existing RAG, citation checks and study tools preserved.
+
+Evidence:
+- Original private CN UNIT-I Notes_2141.pdf: 33 image-only pages, 3.5 MiB. Local real Tesseract/Poppler extraction all 33/33, no failed pages, 24,069 characters, 49.07s. New API job accepted HTTP 202 in 0.074s, completed in 48.25s, 35 chunks and 4,276 words. Search returned 3 page-cited hits; conversation creation HTTP 200 during processing; independent guest saw zero docs. No external provider used for this file and it is not committed.
+- 34 automated unit/integration tests passed, including real scanned PDF OCR and >12 MiB multipart job, concurrent guests, cancellation/retry, provider classification and no remote embeddings without consent. Legacy test_phase1, test_phase2, test_phase3, test_e2e scripts passed. Frontend build succeeded. Lexical evaluation 15 cases: precision@3 0.900, recall@3 1.000, full evidence 15/15, mean query 0.735ms, fit 4.264ms.
+- Browser smoke test blocked by missing Chromium binary in this sandbox. Live Gemini (actual model/key, handwritten quality, semantic vectors) and live Render end-to-end require external verification. OCR text extraction is not perfect handwriting transcription. No paid infrastructure or secrets added.
+
+Remaining: perform build/deployment and direct production checks, verify live Gemini with non-sensitive prompts, confirm browser layout, and verify legacy Office conversion on hosting. No claim of unlimited resources, durable persistence, or all six tasks fully completed.

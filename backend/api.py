@@ -7,11 +7,13 @@ from typing import List, Literal
 from fastapi import FastAPI, File, UploadFile, HTTPException, Query as QueryParam
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from backend import jobs
+import tempfile
 from pydantic import BaseModel, Field
 import os
 from core.engine import IKRLSApp
-from core.extractors import get_extraction_limits
+from core.extractors import get_extraction_limits, SUPPORTED_EXTENSIONS, sanitize_filename
 from core.ocr import check_ocr_capabilities
 from core.tutor import provider_available, provider_status
 from core.study_ai import generate as generate_study
@@ -34,7 +36,7 @@ _local_lock = Lock()
 
 
 class _EngineProxy:
-    def __getattr__(self, name):
+    def current(self):
         global _local_engine
         current = request_engine.get()
         if current is None:
@@ -42,7 +44,10 @@ class _EngineProxy:
                 if _local_engine is None:
                     _local_engine = IKRLSApp()
                 current = _local_engine
-        return getattr(current, name)
+        return current
+
+    def __getattr__(self, name):
+        return getattr(self.current(), name)
 
 
 engine = _EngineProxy()
@@ -53,7 +58,7 @@ class Query(BaseModel):
     k: int = Field(default=6, ge=1, le=12)
     mode: str = Field(default="Detailed Learning", max_length=80)
     sources: list[str] | None = Field(default=None, max_length=50)
-    knowledge_mode: Literal["pdf_only", "pdf_general"] = "pdf_general"
+    knowledge_mode: Literal["pdf_only", "pdf_general", "general"] = "pdf_general"
     allow_external_ai: bool = False
 
 
@@ -99,10 +104,14 @@ def capabilities():
         "provider": p_status,
         "ocr": check_ocr_capabilities(),
         "external_ai_consent": engine.get_consent(),
-        "knowledge_modes": ["pdf_only", "pdf_general"],
+        "knowledge_modes": ["pdf_only", "pdf_general", "general"],
         "external_ai_opt_in_required": True,
         "retrieval": engine.retriever.retrieval_mode(),
-        "limits": get_extraction_limits(engine.public_limits),
+        "limits": {**get_extraction_limits(engine.public_limits),
+                   "max_file_mb": jobs.env_int("IKRLS_GUEST_MAX_FILE_MB", 25) if engine.public_limits else MAX_FILE_SIZE_BYTES // (1024 * 1024),
+                   "max_upload_batch": jobs.env_int("IKRLS_GUEST_MAX_UPLOAD_BATCH", 5),
+                   "supported_extensions": sorted(SUPPORTED_EXTENSIONS)},
+        "background_uploads": True,
         "study_tools": "AI-grounded generation with extractive offline fallback",
     }
 
@@ -157,7 +166,7 @@ async def upload(
     max_batch = int(os.getenv("IKRLS_GUEST_MAX_UPLOAD_BATCH", "5"))
     if public and len(files) > max_batch:
         raise HTTPException(413, f"Upload at most {max_batch} files at a time.")
-    guest_mb = int(os.getenv("IKRLS_GUEST_MAX_FILE_MB", "5"))
+    guest_mb = jobs.env_int("IKRLS_GUEST_MAX_FILE_MB", 25)
     limit = guest_mb * 1024 * 1024 if public else MAX_FILE_SIZE_BYTES
     use_ai = engine.get_consent() if allow_external_ai is None else bool(allow_external_ai)
     results = []
@@ -190,6 +199,79 @@ async def upload(
             )
         )
     return {"results": results, "documents": documents()}
+
+
+@app.post("/api/upload/jobs", status_code=202)
+async def enqueue_upload(
+    files: List[UploadFile] = File(...),
+    allow_external_ai: bool | None = QueryParam(default=None),
+):
+    current = engine.current()
+    max_batch = jobs.env_int("IKRLS_GUEST_MAX_UPLOAD_BATCH", 5)
+    limit = jobs.env_int("IKRLS_GUEST_MAX_FILE_MB", 25) * 1024 * 1024 if current.public_limits else MAX_FILE_SIZE_BYTES
+    if not files or len(files) > max_batch:
+        raise HTTPException(413, f"Choose 1–{max_batch} files per batch.")
+    job = jobs.reserve(current, [sanitize_filename(f.filename or "document") for f in files])
+    if job is None:
+        raise HTTPException(503, "An upload is already processing or the queue is full. Try again shortly.", headers={"Retry-After": "5"})
+    directory = tempfile.TemporaryDirectory(prefix="ikrls-upload-")
+    staged = []
+    try:
+        for i, f in enumerate(files):
+            name = sanitize_filename(f.filename or "document")
+            if Path(name).suffix.lower() not in SUPPORTED_EXTENSIONS:
+                job["results"].append({"name": name, "status": "error", "error_type": "unsupported_format", "error": "Unsupported file format."})
+                job["completed_files"] += 1
+                continue
+            path = Path(directory.name) / str(i)
+            size = 0
+            with path.open("wb") as output:
+                while chunk := await f.read(256 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        break
+                    await run_in_threadpool(output.write, chunk)
+            if not size or size > limit:
+                path.unlink(missing_ok=True)
+                job["results"].append({"name": name, "status": "error", "error_type": "resource_limit",
+                                       "error": f"Empty file or exceeds {limit // (1024 * 1024)} MB."})
+                job["completed_files"] += 1
+            else:
+                staged.append(jobs.DiskFile(name, path))
+        # Persisted consent AND explicit request permission are required for remote extraction.
+        use_ai = current.get_consent() and allow_external_ai is not False
+        jobs.submit(current, job, directory, staged, use_ai)
+        return {"id": job["id"], "state": job["state"]}
+    except BaseException:
+        jobs.release(job, "failed")
+        directory.cleanup()
+        raise
+    finally:
+        for f in files:
+            await f.close()
+
+
+@app.get("/api/upload/jobs")
+def list_upload_jobs():
+    return list(engine.upload_jobs.values())
+
+
+@app.get("/api/upload/jobs/{job_id}")
+def get_upload_job(job_id: str):
+    job = engine.upload_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Upload job not found or workspace expired.")
+    return job
+
+
+@app.delete("/api/upload/jobs/{job_id}")
+def cancel_upload_job(job_id: str):
+    job = engine.upload_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Upload job not found.")
+    if job["state"] in jobs.ACTIVE:
+        job["cancel_requested"] = True
+    return job
 
 
 @app.delete("/api/documents/{name}")
@@ -314,7 +396,7 @@ class ChatMessageRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     k: int = Field(default=6, ge=1, le=10)
     mode: str | None = Field(default=None, max_length=80)
-    knowledge_mode: Literal["pdf_only", "pdf_general"] = "pdf_general"
+    knowledge_mode: Literal["pdf_only", "pdf_general", "general"] = "pdf_general"
     allow_external_ai: bool = False
 
 
@@ -341,8 +423,8 @@ def list_conversations():
 
 @app.post("/api/conversations")
 def create_conversation(payload: ConversationCreate):
-    if engine.public_limits and len(engine.storage.list_conversations()) >= 10:
-        raise HTTPException(429, "Guest limit: 10 study chats. Delete a chat to create another.")
+    if engine.public_limits and len(engine.storage.list_conversations()) >= jobs.env_int("IKRLS_MAX_WORKSPACE_CONVERSATIONS", 100):
+        raise HTTPException(409, "Workspace conversation storage is full. Delete an unused chat.")
     cid = uuid.uuid4().hex[:12]
     return engine.storage.create_conversation(
         cid=cid,
@@ -388,8 +470,8 @@ def post_chat_message(cid: str, payload: ChatMessageRequest):
     conv = engine.storage.get_conversation(cid)
     if not conv:
         raise HTTPException(404, "Conversation not found")
-    if engine.public_limits and len(conv["messages"]) >= 24:
-        raise HTTPException(429, "Guest limit: 12 exchanges per chat. Start a new chat.")
+    if engine.public_limits and len(conv["messages"]) >= jobs.env_int("IKRLS_MAX_CHAT_MESSAGES", 200):
+        raise HTTPException(409, "Chat storage budget reached. Start another chat.")
     q = payload.question.strip()
     if not q:
         raise HTTPException(400, "Question is required")
@@ -401,12 +483,14 @@ def post_chat_message(cid: str, payload: ChatMessageRequest):
     ans = engine.answer(q, k=payload.k, mode=mode, sources=attached, history=history,
                         knowledge_mode=payload.knowledge_mode, allow_external_ai=payload.allow_external_ai)
     auto_title = q[:42] + ("..." if len(q) > 42 else "") if conv["title"] == "New Study Chat" and not conv["messages"] else None
+    if ans.get("answer_type") == "provider_error":
+        raise HTTPException(503 if ans.get("retryable") else 502, ans["answer"], headers={"Retry-After":"10"} if ans.get("retryable") else None)
     engine.storage.add_exchange(cid, q, ans["answer"], ans["sources"], auto_title)
-    return engine.storage.get_conversation(cid)
+    return {**engine.storage.get_conversation(cid), "answer_type": ans.get("answer_type"), "provider_error_type": ans.get("error_type")}
 
 
 class RegenerateRequest(BaseModel):
-    knowledge_mode: Literal["pdf_only", "pdf_general"] = "pdf_general"
+    knowledge_mode: Literal["pdf_only", "pdf_general", "general"] = "pdf_general"
     allow_external_ai: bool = False
 
 
@@ -424,6 +508,8 @@ def regenerate(cid: str, payload: RegenerateRequest):
     history = [m for m in msgs[:-2] if m["id"] > conv.get("context_start", 0)]
     ans = engine.answer(msgs[-2]["text"], mode=conv["mode"], sources=attached, history=history,
                         knowledge_mode=payload.knowledge_mode, allow_external_ai=payload.allow_external_ai)
+    if ans.get("answer_type") == "provider_error":
+        raise HTTPException(503 if ans.get("retryable") else 502, ans["answer"], headers={"Retry-After":"10"} if ans.get("retryable") else None)
     if not engine.storage.regenerate_exchange(cid, msgs[-1]["id"], ans["answer"], ans["sources"]):
         raise HTTPException(409, "Conversation changed; refresh and retry.")
     return engine.storage.get_conversation(cid)

@@ -37,6 +37,15 @@ class RenderHotfixTests(unittest.TestCase):
             self.assertGreater(public.request_body_limit("/api/upload"), 11 * 1024 * 1024)
             self.assertEqual(public.request_body_limit("/api/answer"), 16 * 1024)
 
+    def test_effective_file_size_consistent_with_transport(self):
+        from core.resource_limits import guest_upload_limits
+        with patch.dict(os.environ, {"IKRLS_GUEST_MAX_FILE_MB": "1000", "IKRLS_GUEST_MAX_REQUEST_MB": "42"}):
+            limits = guest_upload_limits()
+            self.assertEqual(limits["max_file_mb"], 40)
+            self.assertEqual(public.request_body_limit("/api/upload/jobs"), 42 * 1024 * 1024)
+            caps = self.client.get("/api/capabilities").json()
+            self.assertEqual(caps["limits"]["max_file_mb"], 40)
+
     def test_expensive_worker_classification(self):
         self.assertFalse(public.is_expensive("/api/capabilities", "GET"))
         self.assertFalse(public.is_expensive("/api/conversations", "POST"))

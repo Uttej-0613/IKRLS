@@ -23,6 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from backend.api import app as inner, request_engine
 from backend import jobs
 from core.engine import IKRLSApp
+from core.resource_limits import guest_upload_limits
 
 COOKIE = "__Host-ikrls_guest"
 IDLE_SECONDS = int(os.getenv("IKRLS_GUEST_IDLE_SECONDS", "3600"))
@@ -150,13 +151,7 @@ async def bounded_body(receive, limit, idle_timeout):
 def request_body_limit(path):
     if path not in {"/api/upload", "/api/upload/jobs"}:
         return 16 * 1024
-    # Per-file cap and per-batch cap must agree with backend.api. The extra
-    # 2 MiB covers multipart boundaries; operators may override the total.
-    file_mb = max(1, int(os.getenv("IKRLS_GUEST_MAX_FILE_MB", "25")))
-    batch = max(1, int(os.getenv("IKRLS_GUEST_MAX_UPLOAD_BATCH", "5")))
-    default_mb = file_mb * batch + 2
-    total_mb = max(1, int(os.getenv("IKRLS_GUEST_MAX_REQUEST_MB", str(default_mb))))
-    return min(total_mb, 256) * 1024 * 1024
+    return guest_upload_limits()["max_request_mb"] * 1024 * 1024
 
 
 def is_expensive(path, method):

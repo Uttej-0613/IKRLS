@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from collections import deque
@@ -394,6 +395,10 @@ def evidence_pack(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def source_label(hit: dict[str, Any]) -> str:
     section = hit.get("section") or hit.get("heading") or "Document"
+    page = hit.get("page")
+    if str(hit["source"]).lower().endswith(".pdf") and page:
+        page_label = f"Page {page}"
+        return f"{hit['source']} · {page_label}" + (f" · {section}" if section.casefold() != page_label.casefold() else "")
     return f"{hit['source']} · {section}"
 
 
@@ -423,12 +428,13 @@ Return ONLY a JSON object with keys:
 grounded: array of objects {"text":"original explanation", "citations":[{"id":"S1","quote":"exact short supporting substring from that excerpt"}]},
 general: string (empty if pdf_only),
 uncertainty: string (empty if not needed).
-Use one or more real citations per grounded paragraph. Quotes must be 8–200 characters copied verbatim from that excerpt. If no answer is supported by evidence, `grounded` must be an empty array []. Do not invent page numbers or source IDs.
+Use one or more real citations per grounded paragraph. Quotes must be 8–200 characters copied verbatim from that excerpt. If no answer is supported by evidence, `grounded` must be an empty array []. Use page numbers exactly as supplied in the source metadata; do not invent page numbers or source IDs. Prefer copying one listed quote_candidate verbatim when it supports the claim.
 """
 
 
 def _normalize_ws(text: str) -> str:
-    return " ".join((text or "").split()).casefold()
+    normalized = unicodedata.normalize("NFKC", text or "").translate(str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"', "‐": "-", "‑": "-", "–": "-", "­": "", "​": ""}))
+    return " ".join(normalized.split()).casefold()
 
 
 def _quote_matches(quote: str, text: str) -> bool:
@@ -439,6 +445,12 @@ def _quote_matches(quote: str, text: str) -> bool:
         return True
     # Tolerate minor whitespace/newline differences from PDF/OCR extraction.
     return _normalize_ws(q) in _normalize_ws(text)
+
+
+def _quote_candidates(hit, question):
+    candidates = [line.strip() for line in re.split(r"(?<=[.!?])\s+|\n+", hit["text"]) if 8 <= len(line.strip()) <= 200]
+    q = set(terms(question))
+    return sorted(dict.fromkeys(candidates), key=lambda line: len(set(terms(line)) & q), reverse=True)[:4]
 
 
 def parse_grounded(raw: str, evidence: list[dict[str, Any]], knowledge_mode: str) -> tuple[str, list[dict[str, Any]]]:
@@ -621,22 +633,29 @@ def answer(
         if evidence or knowledge_mode == "pdf_general":
             try:
                 hist_compact = select_history(history, max_turns=4, max_chars=2000)
-                raw = request_model(
-                    SYSTEM,
-                    {
-                        "question": question[:2000],
-                        "contextual_question": search_query[:2500],
-                        "mode": mode,
-                        "teaching_style": teaching_style,
-                        "knowledge_mode": knowledge_mode,
-                        "recent_conversation": hist_compact,
-                        "evidence": [
-                            {"id": h["citation_id"], "source": source_label(h), "text": h["text"]}
-                            for h in evidence
-                        ],
-                    },
-                )
-                text, sources = parse_grounded(raw, evidence, knowledge_mode)
+                payload = {
+                    "question": question[:2000],
+                    "contextual_question": search_query[:2500],
+                    "mode": mode,
+                    "teaching_style": teaching_style,
+                    "knowledge_mode": knowledge_mode,
+                    "recent_conversation": hist_compact,
+                    "evidence": [
+                        {"id": h["citation_id"], "source": source_label(h), "page": h.get("page"),
+                         "text": h["text"], "quote_candidates": _quote_candidates(h, search_query)}
+                        for h in evidence
+                    ],
+                }
+                raw = request_model(SYSTEM, payload)
+                try:
+                    text, sources = parse_grounded(raw, evidence, knowledge_mode)
+                except ProviderError as exc:
+                    if exc.error_type not in {"citation_validation_failed", "malformed_response"}:
+                        raise
+                    # One bounded repair call, preserving the same evidence and verifier.
+                    repair = SYSTEM + "\nThe earlier output failed citation/schema validation. Return valid JSON. Copy exact quote_candidates verbatim from the listed source when relevant; omit unsupported claims."
+                    raw = request_model(repair, payload, retries=0)
+                    text, sources = parse_grounded(raw, evidence, knowledge_mode)
                 return {
                     "answer": text,
                     "sources": sources,

@@ -9,6 +9,7 @@ from pathlib import Path
 from .extractors import ExtractionError, extract_document, get_extraction_limits, sanitize_filename
 from .retriever import TfidfRetriever
 from .storage import Storage
+from .resource_limits import guest_upload_limits
 from .text_tools import (
     chunk_segments,
     summarize_text,
@@ -224,7 +225,7 @@ class IKRLSApp:
         return results
 
     def _check_public_upload(self, name, data, documents):
-        max_mb = _env_int("IKRLS_GUEST_MAX_FILE_MB", 25)
+        max_mb = guest_upload_limits()["max_file_mb"]
         max_docs = _env_int("IKRLS_GUEST_MAX_DOCS", 0, minimum=0)
         limits = get_extraction_limits(public_limits=True)
         if len(data) > max_mb * 1024 * 1024:

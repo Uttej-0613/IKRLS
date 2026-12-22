@@ -106,8 +106,8 @@ def get_extraction_limits(public_limits: bool = False) -> dict[str, int]:
         return {
             "max_pdf_pages": _env_int("IKRLS_GUEST_MAX_PDF_PAGES", 150),
             "max_ocr_pages": _env_int("IKRLS_GUEST_MAX_OCR_PAGES", 150),
-            "ocr_deadline_sec": _env_int("IKRLS_GUEST_OCR_DEADLINE_SEC", 300),
-            "ocr_page_timeout_sec": _env_int("IKRLS_OCR_PAGE_TIMEOUT_SEC", 12),
+            "ocr_deadline_sec": _env_int("IKRLS_GUEST_OCR_DEADLINE_SEC", 600),
+            "ocr_page_timeout_sec": _env_int("IKRLS_OCR_PAGE_TIMEOUT_SEC", 25),
             "max_zip_entries": _env_int("IKRLS_GUEST_MAX_ZIP_ENTRIES", 1000),
             "max_zip_total_bytes": _env_int("IKRLS_GUEST_MAX_ZIP_MB", 40) * 1024 * 1024,
             "max_zip_entry_bytes": _env_int("IKRLS_GUEST_MAX_ZIP_ENTRY_MB", 15) * 1024 * 1024,

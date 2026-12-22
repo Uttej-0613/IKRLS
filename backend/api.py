@@ -13,6 +13,7 @@ import tempfile
 from pydantic import BaseModel, Field
 import os
 from core.engine import IKRLSApp
+from core.resource_limits import guest_upload_limits
 from core.extractors import get_extraction_limits, SUPPORTED_EXTENSIONS, sanitize_filename
 from core.ocr import check_ocr_capabilities
 from core.tutor import provider_available, provider_status
@@ -108,8 +109,7 @@ def capabilities():
         "external_ai_opt_in_required": True,
         "retrieval": engine.retriever.retrieval_mode(),
         "limits": {**get_extraction_limits(engine.public_limits),
-                   "max_file_mb": jobs.env_int("IKRLS_GUEST_MAX_FILE_MB", 25) if engine.public_limits else MAX_FILE_SIZE_BYTES // (1024 * 1024),
-                   "max_upload_batch": jobs.env_int("IKRLS_GUEST_MAX_UPLOAD_BATCH", 5),
+                   **(guest_upload_limits() if engine.public_limits else {"max_file_mb": MAX_FILE_SIZE_BYTES // (1024 * 1024), "max_upload_batch": jobs.env_int("IKRLS_GUEST_MAX_UPLOAD_BATCH", 5)}),
                    "supported_extensions": sorted(SUPPORTED_EXTENSIONS)},
         "background_uploads": True,
         "study_tools": "AI-grounded generation with extractive offline fallback",
@@ -163,10 +163,10 @@ async def upload(
     if not files:
         raise HTTPException(400, "No files provided")
     public = engine.public_limits
-    max_batch = int(os.getenv("IKRLS_GUEST_MAX_UPLOAD_BATCH", "5"))
+    max_batch = guest_upload_limits()["max_upload_batch"]
     if public and len(files) > max_batch:
         raise HTTPException(413, f"Upload at most {max_batch} files at a time.")
-    guest_mb = jobs.env_int("IKRLS_GUEST_MAX_FILE_MB", 25)
+    guest_mb = guest_upload_limits()["max_file_mb"]
     limit = guest_mb * 1024 * 1024 if public else MAX_FILE_SIZE_BYTES
     use_ai = engine.get_consent() if allow_external_ai is None else bool(allow_external_ai)
     results = []
@@ -207,16 +207,17 @@ async def enqueue_upload(
     allow_external_ai: bool | None = QueryParam(default=None),
 ):
     current = engine.current()
-    max_batch = jobs.env_int("IKRLS_GUEST_MAX_UPLOAD_BATCH", 5)
-    limit = jobs.env_int("IKRLS_GUEST_MAX_FILE_MB", 25) * 1024 * 1024 if current.public_limits else MAX_FILE_SIZE_BYTES
+    max_batch = guest_upload_limits()["max_upload_batch"]
+    limit = guest_upload_limits()["max_file_mb"] * 1024 * 1024 if current.public_limits else MAX_FILE_SIZE_BYTES
     if not files or len(files) > max_batch:
         raise HTTPException(413, f"Choose 1–{max_batch} files per batch.")
     job = jobs.reserve(current, [sanitize_filename(f.filename or "document") for f in files])
     if job is None:
         raise HTTPException(503, "An upload is already processing or the queue is full. Try again shortly.", headers={"Retry-After": "5"})
-    directory = tempfile.TemporaryDirectory(prefix="ikrls-upload-")
+    directory = None
     staged = []
     try:
+        directory = tempfile.TemporaryDirectory(prefix="ikrls-upload-")
         for i, f in enumerate(files):
             name = sanitize_filename(f.filename or "document")
             if Path(name).suffix.lower() not in SUPPORTED_EXTENSIONS:
@@ -244,7 +245,8 @@ async def enqueue_upload(
         return {"id": job["id"], "state": job["state"]}
     except BaseException:
         jobs.release(job, "failed")
-        directory.cleanup()
+        if directory is not None:
+            directory.cleanup()
         raise
     finally:
         for f in files:

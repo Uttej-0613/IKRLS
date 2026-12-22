@@ -342,6 +342,9 @@ function App() {
     if (limits.max_file_mb && files.some(f => f.size > limits.max_file_mb * 1024 * 1024)) {
       setError('A file exceeds the server’s ' + limits.max_file_mb + ' MB resource limit.'); return;
     }
+    if (limits.max_request_mb && files.reduce((sum, f) => sum + f.size, 0) > (limits.max_request_mb - 2) * 1024 * 1024) {
+      setError('This batch exceeds the transport safety budget. Upload fewer files per batch.'); return;
+    }
     uploadBusy.current = true; setUploading(true); setJobStatus(null); setNotice(''); setError('');
     try {
       const fd = new FormData();
@@ -420,7 +423,7 @@ function App() {
 
   const sourceList = (sources) => (sources || []).length > 0 && <div className="source-list">
     {sources.map((source, i) => <details className="source-detail" key={source.citation_id || i}>
-      <summary>{source.citation_id ? '[' + source.citation_id + '] ' : ''}{source.source} · {source.section || 'Page ' + source.page}</summary>
+      <summary>{source.citation_id ? '[' + source.citation_id + '] ' : ''}{source.source} · {/\.pdf$/i.test(source.source) && source.page ? 'Page ' + source.page + (source.section && source.section !== 'Page ' + source.page ? ' · ' + source.section : '') : (source.section || 'Page ' + source.page)}</summary>
       <p>{source.quote || source.text}</p>
       {docs.some(d => d.name === source.source) && <button className="btn-secondary" onClick={() => openReader(source.source)}>Open document</button>}
     </details>)}

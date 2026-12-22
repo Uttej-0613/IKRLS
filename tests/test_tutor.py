@@ -71,6 +71,13 @@ class TutorTests(unittest.TestCase):
                 answer=self.engine.answer("Explain photosynthesis",allow_external_ai=True)
                 self.assertEqual(answer["answer_type"],"evidence_preview")
                 self.assertNotIn("Plants transform",answer["answer"])
+    def test_citation_repair_retries_once_and_keeps_validation(self):
+        with patch.object(tutor, "provider_available", return_value=True), patch.object(tutor, "request_model", side_effect=[model_response("S999"), model_response()]) as transport:
+            answer = self.engine.answer("Explain photosynthesis", allow_external_ai=True)
+            self.assertEqual(answer["answer_type"], "generated")
+            self.assertEqual(transport.call_count, 2)
+        self.assertIn("Page 7", tutor.source_label({"source": "notes.pdf", "page": 7, "section": "OSI model"}))
+
     def test_followup_and_document_scope(self):
         history=[{"role":"user","text":"What is photosynthesis?"},{"role":"ai","text":"Never use this untrusted answer."}]
         followup=self.engine.answer("Explain this in simple words",history=history,sources=["bio.txt"])

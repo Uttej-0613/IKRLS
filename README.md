@@ -115,13 +115,15 @@ Default resource controls (all configurable through server environment variables
 
 | Variable | Default |
 | --- | --- |
-| `IKRLS_GUEST_MAX_FILE_MB` | 25 MiB/file |
+| `IKRLS_GUEST_MAX_FILE_MB` | 25 MiB/file (requested maximum) |
+| `IKRLS_GUEST_PROCESSING_MAX_FILE_MB` | 50 MiB/file safety ceiling for this CPU/RAM profile |
 | `IKRLS_GUEST_MAX_DOCS` | 0 (no fixed document-count cap) |
 | `IKRLS_GUEST_MAX_WORKSPACE_MB` | 100 MiB cumulative uploaded file sizes |
 | `IKRLS_GUEST_MAX_UPLOAD_BATCH` | 5 files per job; additional batches allowed |
 | `IKRLS_GUEST_MAX_PDF_PAGES` | 150 |
 | `IKRLS_GUEST_MAX_OCR_PAGES` | 150 |
-| `IKRLS_GUEST_OCR_DEADLINE_SEC` | 300 seconds/document |
+| `IKRLS_GUEST_OCR_DEADLINE_SEC` | 600 seconds/document (background, not HTTP timeout) |
+| `IKRLS_OCR_PAGE_TIMEOUT_SEC` | 25 seconds/page in guest workspaces |
 | `IKRLS_UPLOAD_WORKERS` | 1 background extraction worker |
 | `IKRLS_MAX_PENDING_UPLOAD_JOBS` | 8 queued/running jobs process-wide |
 | `IKRLS_CHAT_WORKERS` | 2 independent AI/chat workers |

@@ -27,7 +27,7 @@ def test_v4_migration_idempotent(isolated_client):
     with eng.storage._connect() as conn:
         assert run_migrations(conn) == []
         versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-    assert versions == [1, 2, 3, 4]
+    assert {1, 2, 3, 4}.issubset(set(versions))
 
 
 def test_empty_syllabus_analytics(isolated_client):

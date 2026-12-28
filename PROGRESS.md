@@ -126,3 +126,19 @@ Added on top of the existing document-RAG workspace without modifying `main` or 
 - **API Router (`backend/progress_routes.py`)**: Mounted on `backend/api.py` under `/api/progress/*` with strict workspace ownership checks.
 - **Frontend (`frontend/src/ProgressDashboard.jsx`, `frontend/src/LearningHub.jsx`)**: Connected `My Progress` tab with loading, empty, and error states.
 - **Tests (`tests/test_phase4_progress.py`)**: 5/5 passed; combined Phase 1–4 suite 10/10 passed; `npm run build` passed.
+
+
+---
+
+## IKRLS 2.0 — Phase 5: Automated Reminders & Notifications (branch: `feature/ikrls-2.0`)
+
+- **Migration (`core/migrations.py`)**: Added idempotent `v005_automated_reminders_and_notifications` (`notification_preferences`, `push_subscriptions`, `reminder_cycles`, `notification_deliveries`).
+- **Service (`core/notifications.py`)**:
+  - Configurable reminder preferences (default 12h frequency, timezone via `ZoneInfo`, overnight-aware quiet hours, post-study cooldown).
+  - Study-aware suppression (suppresses during active study sessions and cooldown windows).
+  - DB-backed idempotent `reminder_cycles` (`UNIQUE(workspace_id, window_key)`).
+  - SMTP email sender hook (env-configured: `IKRLS_SMTP_HOST`, `IKRLS_SMTP_PORT`, `IKRLS_SMTP_USER`, `IKRLS_SMTP_PASSWORD`, `IKRLS_SMTP_FROM`).
+  - Push subscription persistence, removal, cross-workspace hijack protection, and expiry marking on `410`/expired errors.
+- **API Router (`backend/notification_routes.py`)**: Mounted on `backend/api.py` under `/api/notifications/*`.
+- **Frontend (`frontend/public/sw.js`, `frontend/src/NotificationSettings.jsx`, `frontend/src/LearningHub.jsx`)**: Service worker + `Reminders` tab UI.
+- **Tests (`tests/test_phase5_notifications.py`)**: 4/4 passed; combined Phase 1–5 suite 14/14 passed; `npm run build` passed.

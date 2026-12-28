@@ -344,11 +344,87 @@ def _v004_learning_progress_and_intelligence(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS ix_recommendations_ws_status ON study_recommendations(workspace_id, kind, status)")
 
 
+def _v005_automated_reminders_and_notifications(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS notification_preferences (
+            workspace_id TEXT PRIMARY KEY,
+            user_id TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            email_enabled INTEGER NOT NULL DEFAULT 1,
+            push_enabled INTEGER NOT NULL DEFAULT 0,
+            frequency_hours INTEGER NOT NULL DEFAULT 12 CHECK (frequency_hours >= 1 AND frequency_hours <= 168),
+            timezone TEXT NOT NULL DEFAULT 'UTC',
+            quiet_hours_start TEXT,
+            quiet_hours_end TEXT,
+            cooldown_minutes INTEGER NOT NULL DEFAULT 30,
+            last_reminded_at TEXT,
+            next_eligible_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (workspace_id) REFERENCES learning_workspaces(id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS push_subscriptions (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            user_id TEXT,
+            endpoint TEXT NOT NULL UNIQUE,
+            p256dh TEXT NOT NULL,
+            auth TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            last_error TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (workspace_id) REFERENCES learning_workspaces(id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS reminder_cycles (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            window_key TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'suppressed', 'failed')),
+            suppressed_reason TEXT,
+            pending_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE (workspace_id, window_key),
+            FOREIGN KEY (workspace_id) REFERENCES learning_workspaces(id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS notification_deliveries (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            cycle_id TEXT NOT NULL,
+            channel TEXT NOT NULL CHECK (channel IN ('email', 'push')),
+            status TEXT NOT NULL CHECK (status IN ('sent', 'failed', 'suppressed', 'skipped')),
+            attempts INTEGER NOT NULL DEFAULT 1,
+            error_message TEXT,
+            delivered_at TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (workspace_id) REFERENCES learning_workspaces(id) ON DELETE CASCADE,
+            FOREIGN KEY (cycle_id) REFERENCES reminder_cycles(id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_push_subs_ws_active ON push_subscriptions(workspace_id, is_active)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_reminder_cycles_ws_time ON reminder_cycles(workspace_id, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_deliveries_cycle ON notification_deliveries(cycle_id)")
+
+
 MIGRATIONS: List[Tuple[int, str, MigrationFn]] = [
     (1, "v001_identity_and_workspaces", _v001_identity_and_workspaces),
     (2, "v002_syllabus_intelligence", _v002_syllabus_intelligence),
     (3, "v003_persistent_learning_engine", _v003_persistent_learning_engine),
     (4, "v004_learning_progress_and_intelligence", _v004_learning_progress_and_intelligence),
+    (5, "v005_automated_reminders_and_notifications", _v005_automated_reminders_and_notifications),
 ]
 
 

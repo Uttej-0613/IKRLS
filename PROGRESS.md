@@ -95,3 +95,18 @@ Original CN UNIT-I Notes_2141.pdf production test on 5b2fc8e (AI consent disable
 Render deploy dep-dcl7th61egvs73ct3mi0 reached live on 2026-12-22. GitHub Actions IKRLS quality run 51072824811 succeeded (backend 36 regression tests plus phase/e2e scripts and retrieval benchmark; frontend production build). Live capabilities confirmed effective 50 MiB files, 252 MiB request, 100 MiB workspace, 600-second OCR budget and 25-second page allowance. A synthetic 12,801,542-byte PDF was accepted HTTP 202 and indexed 1/1 pages, native extraction. Live Gemini generated a grounded answer citing the exact synthetic codename LUMEN-42, with validated quotation and explicit page 1 metadata. The real original CN UNIT-I Notes_2141.pdf (33 scanned pages, 3.6 MB) was accepted HTTP 202 and completed successfully with Tesseract, **33/33 pages indexed, no reported extraction failures**, approximately 439.5 seconds from the start of polling. Remote AI consent was disabled for the original private file, so it was not transmitted to Gemini. A second guest could create conversations (HTTP 200) and could not access the first guest's job (HTTP 404); documents remained isolated. Both temporary test workspaces were cleared. The original is not committed. Full page indexing does not guarantee character-perfect handwriting recognition. Production code revision remains eff9919; this final follow-up is documentation only.
 
 Remaining: free hosting still has finite CPU/memory/provider quotas and ephemeral storage; cancellation is cooperative at file boundaries, not instantaneous during an OCR page. Persistent restart recovery, resumable transfer, full streaming chat UI, exhaustive cross-device/accessibility verification, and legacy Office conversion on this deployment remain unverified or incomplete. No paid resources were enabled.
+
+
+---
+
+## IKRLS 2.0 — Reconstructed Phases 1–3 Foundations (branch: `feature/ikrls-2.0`)
+
+Added on top of the existing document-RAG workspace without modifying `main` or deploying:
+
+- **Versioned Migrations (`core/migrations.py`)**: Idempotent `schema_migrations` runner (`v001_identity_and_workspaces`, `v002_syllabus_intelligence`, `v003_persistent_learning_engine`).
+- **Phase 1 — Identity & Workspaces (`core/auth.py`)**: scrypt password hashing, SHA-256 token hashing, single-use expiring email verification & password reset tokens, server-side sessions with revocation, rate limiting, persistent `guest_workspaces` / `learning_workspaces`, and transactional idempotent `guest_migrations`.
+- **Phase 2 — Syllabus Intelligence (`core/syllabus.py`)**: Deterministic fallback parser + optional validated Gemini JSON extraction, confidence scores, warnings, `Syllabus -> Subject -> Unit -> Chapter -> Topic` hierarchy editing, confirmation, and deletion.
+- **Phase 3 — Persistent AI Learning Engine (`core/learning.py`)**: Topic-scoped RAG Q&A with insufficient-context detection, persistent `study_materials` with classification (`uploaded_source`, `ai_supplementary`, `mixed`) and caching, pure-Python multi-page PDF export, persistent `quizzes` (answer keys hidden pre-submission), server-side grading, and duplicate submission protection.
+- **API Router (`backend/learning_routes.py`)**: Mounted on `backend/api.py`.
+- **Frontend (`frontend/src/LearningHub.jsx`)**: Account/migration, My Syllabus, and Topic Learning UI component.
+- **Tests (`tests/test_ikrls2_foundations.py`)**: 5/5 passed.

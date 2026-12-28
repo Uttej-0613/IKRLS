@@ -117,6 +117,9 @@ class Storage:
             conn.execute("CREATE INDEX IF NOT EXISTS ix_chunks_source ON chunks(source)")
             conn.execute("CREATE INDEX IF NOT EXISTS ix_documents_doc_id ON documents(doc_id)")
 
+            from core.migrations import run_migrations
+            run_migrations(conn)
+
     def get_setting(self, key: str, default: str = "") -> str:
         with self._connect() as conn:
             row = conn.execute("SELECT value FROM workspace_settings WHERE key = ?", (key,)).fetchone()

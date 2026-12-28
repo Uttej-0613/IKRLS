@@ -1,6 +1,7 @@
 """FastAPI router for IKRLS 2.0 Phase 5 — Automated Reminders & Notifications."""
 from __future__ import annotations
 
+import os
 from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, Cookie, HTTPException, Query, Request
@@ -8,7 +9,12 @@ from pydantic import BaseModel, Field
 
 from backend.learning_routes import _resolve_workspace
 from core.auth import AuthService
-from core.notifications import NotificationService, default_smtp_sender
+from core.notifications import (
+    NotificationService,
+    default_smtp_sender,
+    default_webpush_sender,
+    get_delivery_status,
+)
 
 
 class NotificationPreferencesUpdate(BaseModel):
@@ -124,6 +130,17 @@ def create_notification_router(get_engine: Callable[[], Any]) -> APIRouter:
         ctx = _resolve_workspace(auth, request, ikrls_session, None)
         return {"cycles": notif.list_history(ctx["workspace_id"], limit=limit)}
 
+    @router.get("/api/notifications/status")
+    def notification_status():
+        return get_delivery_status()
+
+    @router.get("/api/notifications/push/vapid-public-key")
+    def vapid_public_key():
+        pub = os.getenv("IKRLS_VAPID_PUBLIC_KEY", "").strip()
+        if not pub:
+            raise HTTPException(503, "Web Push VAPID public key is not configured.")
+        return {"public_key": pub}
+
     @router.post("/api/notifications/trigger")
     def trigger_reminder_check(
         request: Request,
@@ -134,6 +151,7 @@ def create_notification_router(get_engine: Callable[[], Any]) -> APIRouter:
         return notif.evaluate_and_dispatch(
             ctx["workspace_id"],
             email_sender=default_smtp_sender,
+            push_sender=default_webpush_sender,
         )
 
     return router

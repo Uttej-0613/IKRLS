@@ -9,6 +9,8 @@ Implements:
 """
 from __future__ import annotations
 
+import ipaddress
+import json
 import os
 import re
 import smtplib
@@ -16,6 +18,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from core.storage import Storage
@@ -23,6 +26,66 @@ from core.storage import Storage
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 DEFAULT_FREQUENCY_HOURS = 12
 ACTIVE_SESSION_MAX_MINUTES = 120
+
+
+def validate_push_endpoint(endpoint: str) -> str:
+    """Validate push subscription endpoint to mitigate SSRF risks."""
+    clean = (endpoint or "").strip()
+    parsed = urlparse(clean)
+    if parsed.scheme != "https":
+        raise ValueError("Push subscription endpoint must use HTTPS.")
+    host = (parsed.hostname or "").lower()
+    if not host or host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+        raise ValueError("Push subscription endpoint host is not allowed.")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            raise ValueError("Push subscription endpoint cannot target a private IP address.")
+    except ValueError as exc:
+        if "private IP" in str(exc):
+            raise
+    return clean
+
+
+def get_delivery_status() -> Dict[str, Any]:
+    """Return non-sensitive readiness status for email and Web Push delivery."""
+    smtp_configured = bool(os.getenv("IKRLS_SMTP_HOST", "").strip())
+    vapid_pub = os.getenv("IKRLS_VAPID_PUBLIC_KEY", "").strip()
+    vapid_priv = os.getenv("IKRLS_VAPID_PRIVATE_KEY", "").strip()
+    vapid_sub = os.getenv("IKRLS_VAPID_SUBJECT", "").strip()
+    try:
+        import pywebpush  # noqa: F401
+        pywebpush_installed = True
+    except ImportError:
+        pywebpush_installed = False
+    return {
+        "email_smtp_configured": smtp_configured,
+        "webpush_vapid_configured": bool(vapid_pub and vapid_priv and vapid_sub),
+        "webpush_library_installed": pywebpush_installed,
+        "webpush_ready": bool(vapid_pub and vapid_priv and vapid_sub and pywebpush_installed),
+    }
+
+
+def default_webpush_sender(subscription: Dict[str, Any], subject: str, body: str) -> None:
+    """Dispatch an encrypted Web Push notification via pywebpush using VAPID env vars."""
+    priv_key = os.getenv("IKRLS_VAPID_PRIVATE_KEY", "").strip()
+    vapid_sub = os.getenv("IKRLS_VAPID_SUBJECT", "").strip()
+    if not priv_key or not vapid_sub:
+        raise RuntimeError("Web Push VAPID credentials are not configured.")
+    from pywebpush import webpush  # type: ignore[import-untyped]
+    payload = json.dumps({"title": subject, "body": body})
+    sub_info = {
+        "endpoint": subscription["endpoint"],
+        "keys": {"p256dh": subscription["p256dh"], "auth": subscription["auth"]},
+    }
+    webpush(
+        subscription_info=sub_info,
+        data=payload,
+        vapid_private_key=priv_key,
+        vapid_claims={"sub": vapid_sub},
+        timeout=10,
+    )
+
 
 
 def _new_id(prefix: str) -> str:
@@ -207,8 +270,7 @@ class NotificationService:
         *,
         user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not endpoint.startswith("https://") and not endpoint.startswith("http://localhost"):
-            raise ValueError("Push subscription endpoint must use HTTPS.")
+        endpoint = validate_push_endpoint(endpoint)
         now_s = _fmt_dt(_utcnow())
         with self.storage._connect() as conn:
             existing = conn.execute("SELECT id, workspace_id FROM push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()

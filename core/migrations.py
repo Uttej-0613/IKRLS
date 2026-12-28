@@ -280,10 +280,75 @@ def _v003_persistent_learning_engine(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS ix_quiz_attempts_quiz ON quiz_attempts(quiz_id)")
 
 
+def _v004_learning_progress_and_intelligence(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS topic_progress (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            user_id TEXT,
+            topic_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'not_started' CHECK (status IN ('not_started', 'in_progress', 'completed')),
+            completion_source TEXT CHECK (completion_source IS NULL OR completion_source IN ('student', 'system_confirmed')),
+            last_studied_at TEXT,
+            completed_at TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE (workspace_id, topic_id),
+            FOREIGN KEY (workspace_id) REFERENCES learning_workspaces(id) ON DELETE CASCADE,
+            FOREIGN KEY (topic_id) REFERENCES syllabus_topics(id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS learning_activity (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            user_id TEXT,
+            topic_id TEXT,
+            activity_type TEXT NOT NULL,
+            dedupe_key TEXT,
+            duration_seconds INTEGER,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE (workspace_id, dedupe_key),
+            FOREIGN KEY (workspace_id) REFERENCES learning_workspaces(id) ON DELETE CASCADE,
+            FOREIGN KEY (topic_id) REFERENCES syllabus_topics(id) ON DELETE SET NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS study_recommendations (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            topic_id TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'study' CHECK (kind IN ('study', 'completion')),
+            priority TEXT NOT NULL DEFAULT 'medium' CHECK (priority IN ('high', 'medium', 'low')),
+            reason TEXT NOT NULL,
+            evidence_json TEXT NOT NULL DEFAULT '[]',
+            next_action TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'accepted', 'rejected')),
+            cache_key TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            decided_at TEXT,
+            FOREIGN KEY (workspace_id) REFERENCES learning_workspaces(id) ON DELETE CASCADE,
+            FOREIGN KEY (topic_id) REFERENCES syllabus_topics(id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_topic_progress_ws ON topic_progress(workspace_id, status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_learning_activity_ws_time ON learning_activity(workspace_id, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_learning_activity_ws_topic ON learning_activity(workspace_id, topic_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_recommendations_ws_status ON study_recommendations(workspace_id, kind, status)")
+
+
 MIGRATIONS: List[Tuple[int, str, MigrationFn]] = [
     (1, "v001_identity_and_workspaces", _v001_identity_and_workspaces),
     (2, "v002_syllabus_intelligence", _v002_syllabus_intelligence),
     (3, "v003_persistent_learning_engine", _v003_persistent_learning_engine),
+    (4, "v004_learning_progress_and_intelligence", _v004_learning_progress_and_intelligence),
 ]
 
 

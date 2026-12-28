@@ -212,14 +212,14 @@ export default function LearningHub({ onClose }) {
       </div>
 
       <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
-        {["syllabus", "topic", "account"].map((t) => (
+        {["progress", "syllabus", "topic", "account"].map((t) => (
           <button
             key={t}
             type="button"
             onClick={() => setTab(t)}
             style={{ fontWeight: tab === t ? 700 : 400, padding: "6px 12px" }}
           >
-            {t === "syllabus" ? "My Syllabus" : t === "topic" ? "Topic Learning" : "Account & Migration"}
+            {t === "progress" ? "My Progress" : t === "syllabus" ? "My Syllabus" : t === "topic" ? "Topic Learning" : "Account & Migration"}
           </button>
         ))}
         <span style={{ marginLeft: "auto", opacity: 0.75, fontSize: 13 }}>
@@ -229,6 +229,8 @@ export default function LearningHub({ onClose }) {
 
       {error && <div style={{ color: "#ef4444", marginBottom: 12 }}>{error}</div>}
       {notice && <div style={{ color: "#10b981", marginBottom: 12 }}>{notice}</div>}
+
+      {tab === "progress" && <ProgressDashboard />}
 
       {tab === "account" && (
         <section style={{ display: "grid", gap: 10, maxWidth: 420 }}>

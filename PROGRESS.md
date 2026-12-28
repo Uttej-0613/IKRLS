@@ -110,3 +110,19 @@ Added on top of the existing document-RAG workspace without modifying `main` or 
 - **API Router (`backend/learning_routes.py`)**: Mounted on `backend/api.py`.
 - **Frontend (`frontend/src/LearningHub.jsx`)**: Account/migration, My Syllabus, and Topic Learning UI component.
 - **Tests (`tests/test_ikrls2_foundations.py`)**: 5/5 passed.
+
+
+---
+
+## IKRLS 2.0 — Phase 4: Learning Progress & Intelligence (branch: `feature/ikrls-2.0`)
+
+- **Migration (`core/migrations.py`)**: Added idempotent `v004_learning_progress_and_intelligence` (`topic_progress`, `learning_activity`, `study_recommendations`).
+- **Service (`core/progress.py`)**:
+  - Topic progress tracking (`not_started`, `in_progress`, `completed`) with `completion_source` (`student`, `system_confirmed`), timestamps, and safe reopening.
+  - Learning activity tracking with server-generated timestamps, `dedupe_key` deduplication, explicit study-session duration cap (4 hours), and zero auto-completion.
+  - Backend-computed overall, subject, unit, and topic analytics plus empty-syllabus safety.
+  - Quiz performance analytics (total attempts, avg/best/latest, trend, weak topics `< 60%`).
+  - Evidence-based study recommendations and separate completion recommendations requiring explicit student confirmation.
+- **API Router (`backend/progress_routes.py`)**: Mounted on `backend/api.py` under `/api/progress/*` with strict workspace ownership checks.
+- **Frontend (`frontend/src/ProgressDashboard.jsx`, `frontend/src/LearningHub.jsx`)**: Connected `My Progress` tab with loading, empty, and error states.
+- **Tests (`tests/test_phase4_progress.py`)**: 5/5 passed; combined Phase 1–4 suite 10/10 passed; `npm run build` passed.

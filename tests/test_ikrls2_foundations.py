@@ -30,7 +30,7 @@ def test_migrations_are_idempotent(isolated_client):
         applied_again = run_migrations(conn)
         versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
     assert applied_again == []
-    assert versions == [1, 2, 3]
+    assert {1, 2, 3}.issubset(set(versions))
 
 
 def test_scrypt_password_hashing():

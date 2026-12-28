@@ -56,6 +56,9 @@ engine = _EngineProxy()
 from backend.learning_routes import create_learning_router
 app.include_router(create_learning_router(engine.current))
 
+from backend.progress_routes import create_progress_router
+app.include_router(create_progress_router(engine.current))
+
 
 class Query(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
